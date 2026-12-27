@@ -1,5 +1,7 @@
 # Secrets
 .env
+.env.*
+!.env.example
 *.env.local
 
 # Runtime data
@@ -22,11 +24,16 @@ htmlcov/
 
 # Virtual environments
 .venv/
+.venv[0-9]*/
+.verify/
 venv/
 env/
 
 # Local databases and vector stores
 *.db
+*.db-*
+*.sqlite-*
+*.sqlite3-*
 *.sqlite
 *.sqlite3
 chroma_db/

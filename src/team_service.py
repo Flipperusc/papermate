@@ -5,8 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from src.db import get_db_connection, init_db
-
+from src.db import db_session, init_db, transaction
 
 ROLE_ORDER = {
     "viewer": 10,
@@ -54,7 +53,7 @@ def can_write(role: str | None) -> bool:
 def ensure_user_workspace(user_id: int) -> dict[str, Any]:
     """Ensure a user has at least one team and one project."""
     init_db()
-    with get_db_connection() as connection:
+    with transaction() as connection:
         membership = connection.execute(
             """
             SELECT t.team_id, t.name, m.role
@@ -114,7 +113,9 @@ def ensure_user_workspace(user_id: int) -> dict[str, Any]:
         }
 
 
-def ensure_default_project_for_connection(connection, team_id: int, user_id: int | None = None) -> dict[str, Any]:
+def ensure_default_project_for_connection(
+    connection, team_id: int, user_id: int | None = None
+) -> dict[str, Any]:
     """Ensure a default project exists using an existing SQLite connection."""
     row = connection.execute(
         """
@@ -146,8 +147,7 @@ def ensure_default_project_for_connection(connection, team_id: int, user_id: int
 def list_user_teams(user_id: int) -> list[dict[str, Any]]:
     """Return teams visible to a user."""
     init_db()
-    ensure_user_workspace(user_id)
-    with get_db_connection() as connection:
+    with db_session() as connection:
         rows = connection.execute(
             """
             SELECT
@@ -170,7 +170,7 @@ def list_user_teams(user_id: int) -> list[dict[str, Any]]:
 def get_user_team_role(user_id: int, team_id: int) -> str | None:
     """Return a user's role in one team."""
     init_db()
-    with get_db_connection() as connection:
+    with db_session() as connection:
         row = connection.execute(
             """
             SELECT role
@@ -194,7 +194,7 @@ def list_projects(user_id: int, team_id: int) -> list[dict[str, Any]]:
     """Return projects for a team visible to a user."""
     require_team_role(user_id, team_id, "viewer")
     init_db()
-    with get_db_connection() as connection:
+    with db_session() as connection:
         ensure_default_project_for_connection(connection, team_id, user_id)
         rows = connection.execute(
             """
@@ -211,7 +211,7 @@ def list_projects(user_id: int, team_id: int) -> list[dict[str, Any]]:
 def get_project(project_id: int, user_id: int, team_id: int | None = None) -> dict[str, Any] | None:
     """Return one project if visible to user."""
     init_db()
-    with get_db_connection() as connection:
+    with db_session() as connection:
         row = connection.execute(
             """
             SELECT project_id, team_id, name, created_by_user_id, created_at, updated_at
@@ -233,7 +233,7 @@ def create_team(user_id: int, name: str) -> dict[str, Any]:
     """Create a team and make the current user its owner."""
     clean_name = normalize_team_name(name)
     init_db()
-    with get_db_connection() as connection:
+    with db_session() as connection:
         cursor = connection.execute(
             """
             INSERT INTO teams (name, owner_user_id)
@@ -256,7 +256,7 @@ def create_team(user_id: int, name: str) -> dict[str, Any]:
 def get_team(team_id: int, user_id: int) -> dict[str, Any] | None:
     """Return one team visible to a user."""
     init_db()
-    with get_db_connection() as connection:
+    with db_session() as connection:
         row = connection.execute(
             """
             SELECT t.team_id, t.name, t.owner_user_id, m.role, t.created_at, t.updated_at
@@ -273,7 +273,7 @@ def create_project(user_id: int, team_id: int, name: str) -> dict[str, Any]:
     """Create a project inside a team."""
     require_team_role(user_id, team_id, "admin")
     clean_name = normalize_team_name(name)
-    with get_db_connection() as connection:
+    with db_session() as connection:
         cursor = connection.execute(
             """
             INSERT INTO projects (team_id, name, created_by_user_id)
@@ -289,7 +289,7 @@ def create_project(user_id: int, team_id: int, name: str) -> dict[str, Any]:
 def list_team_members(user_id: int, team_id: int) -> list[dict[str, Any]]:
     """Return team members when requester can see the team."""
     require_team_role(user_id, team_id, "viewer")
-    with get_db_connection() as connection:
+    with db_session() as connection:
         rows = connection.execute(
             """
             SELECT
@@ -328,7 +328,8 @@ def add_team_member_by_username(
     if clean_role == "owner":
         raise ValueError("不能直接添加 owner 角色成员。")
     clean_username = re.sub(r"\s+", "", username or "").strip()
-    with get_db_connection() as connection:
+    with transaction() as connection:
+        require_team_role(requester_user_id, team_id, "admin")
         user = connection.execute(
             """
             SELECT user_id, username
@@ -339,13 +340,14 @@ def add_team_member_by_username(
         ).fetchone()
         if not user:
             raise ValueError("没有找到这个用户名。")
+        if connection.execute(
+            "SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ?", (team_id, user["user_id"])
+        ).fetchone():
+            raise ValueError("该用户已在团队中，请在成员列表中调整角色。")
         connection.execute(
             """
             INSERT INTO team_members (team_id, user_id, role)
             VALUES (?, ?, ?)
-            ON CONFLICT(team_id, user_id) DO UPDATE SET
-                role = excluded.role,
-                updated_at = CURRENT_TIMESTAMP
             """,
             (int(team_id), int(user["user_id"]), clean_role),
         )
@@ -366,7 +368,8 @@ def update_team_member_role(
     """Change a member role."""
     require_team_role(requester_user_id, team_id, "admin")
     clean_role = normalize_role(role)
-    with get_db_connection() as connection:
+    with transaction() as connection:
+        require_team_role(requester_user_id, team_id, "admin")
         target = connection.execute(
             """
             SELECT role
@@ -394,7 +397,8 @@ def update_team_member_role(
 def remove_team_member(requester_user_id: int, team_id: int, target_user_id: int) -> None:
     """Remove a non-owner member from a team."""
     require_team_role(requester_user_id, team_id, "admin")
-    with get_db_connection() as connection:
+    with transaction() as connection:
+        require_team_role(requester_user_id, team_id, "admin")
         target = connection.execute(
             """
             SELECT role

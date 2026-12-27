@@ -9,9 +9,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from config import PROJECT_ROOT, settings
-from src.external_call import RetryPolicy, call_with_retries
+from src.external_call import RetryPolicy, call_with_retries, release_client, safe_error_message
 from src.logger import get_logger
-
 
 QWEN_VLM_SYSTEM_PROMPT = (
     "You are PaperMate's image understanding component for academic papers. "
@@ -47,9 +46,7 @@ class QwenVLMClient:
         self.api_key = api_key if api_key is not None else settings.vlm_api_key
         self.base_url = base_url or settings.vlm_base_url
         self.timeout = timeout if timeout is not None else settings.vlm_timeout
-        self.temperature = (
-            temperature if temperature is not None else settings.vlm_temperature
-        )
+        self.temperature = temperature if temperature is not None else settings.vlm_temperature
         self.max_tokens = max_tokens if max_tokens is not None else settings.vlm_max_tokens
         self.retry_policy = retry_policy or RetryPolicy(
             max_attempts=settings.external_api_max_attempts,
@@ -59,9 +56,9 @@ class QwenVLMClient:
 
     def describe(self, image: dict[str, Any]) -> str:
         """Return a structured VLM description for one image metadata record."""
-        client = self._create_client()
         image_url = image_url_for_qwen(image)
         prompt = build_image_prompt(image)
+        client = self._create_client()
 
         def request_description():
             return client.chat.completions.create(
@@ -88,9 +85,13 @@ class QwenVLMClient:
                 policy=self.retry_policy,
             )
         except Exception as exc:
-            logger.exception("Qwen VLM call failed. model=%s base_url=%s", self.model, self.base_url)
-            raise VLMCallError(str(exc)) from exc
+            logger.warning("Qwen VLM call failed. model=%s error=%s", self.model, safe_error_message(exc))
+            raise VLMCallError("视觉描述生成失败。") from None
+        finally:
+            release_client(client, logger)
 
+        if not response.choices or getattr(response.choices[0], "finish_reason", None) not in {None, "stop"}:
+            raise VLMCallError("视觉模型只返回了部分内容。")
         content = response.choices[0].message.content
         description = normalize_response_content(content)
         if not description:
@@ -99,9 +100,7 @@ class QwenVLMClient:
 
     def _create_client(self):
         if not self.api_key:
-            raise VLMConfigError(
-                "Missing VLM API key. Set VLM_API_KEY or DASHSCOPE_API_KEY in .env."
-            )
+            raise VLMConfigError("Missing VLM API key. Set VLM_API_KEY or DASHSCOPE_API_KEY in .env.")
 
         try:
             from openai import OpenAI
@@ -114,7 +113,7 @@ class QwenVLMClient:
         }
         if self.timeout is not None:
             client_kwargs["timeout"] = self.timeout
-        return OpenAI(**client_kwargs)
+        return OpenAI(**client_kwargs, max_retries=0)
 
 
 def build_image_prompt(image: dict[str, Any]) -> str:
@@ -148,9 +147,7 @@ def image_url_for_qwen(image: dict[str, Any]) -> str:
         )
 
     mime_type = (
-        str(image.get("mime_type") or "").strip()
-        or mimetypes.guess_type(local_path.name)[0]
-        or "image/png"
+        str(image.get("mime_type") or "").strip() or mimetypes.guess_type(local_path.name)[0] or "image/png"
     )
     if mime_type == "application/octet-stream":
         mime_type = "image/png"

@@ -4,20 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from src.card_formats import CARD_FIELD_LABELS, UNKNOWN_VALUE
 from src.db import get_paper_chunks
-from src.llm_client import LLMClient
+from src.errors import AppError, ErrorCode
+from src.llm_client import DEEPSEEK_CALL_FAILED_MESSAGE, LLMClient
 
-
-UNKNOWN_VALUE = "原文未明确说明"
-CARD_FIELDS = [
-    "论文标题",
-    "作者",
-    "年份",
-    "研究领域",
-    "研究问题",
-    "方法概述",
-    "实验数据集",
-]
+CARD_FIELDS = list(CARD_FIELD_LABELS.values())
 PRIORITY_SECTIONS = [
     "Abstract",
     "Introduction",
@@ -57,9 +49,7 @@ def select_card_context(chunks: list[dict[str, Any]], max_chars: int = 18000) ->
 
     for section in PRIORITY_SECTIONS:
         matches = [
-            chunk
-            for chunk in chunks
-            if section.lower() in str(chunk.get("section_title") or "").lower()
+            chunk for chunk in chunks if section.lower() in str(chunk.get("section_title") or "").lower()
         ]
         for chunk in matches[:4]:
             add_chunk(chunk)
@@ -163,10 +153,14 @@ class CardPipeline:
         chunks = get_paper_chunks(paper_id)
         context = select_card_context(chunks)
         if not context:
-            return empty_literature_card()
+            raise AppError(ErrorCode.CHUNK_EMPTY, recoverable=False)
 
         prompt = build_card_prompt(context)
         markdown = self.llm_client.generate(prompt, temperature=0.2, max_tokens=1600)
+        if markdown == DEEPSEEK_CALL_FAILED_MESSAGE or not any(
+            f"## {field}" in markdown for field in CARD_FIELDS
+        ):
+            raise AppError(ErrorCode.DEEPSEEK_LLM_FAILED, user_message="模型未返回有效的文献卡片，请重试。")
         return ensure_required_card_fields(markdown)
 
     def create_cards(self, paper_text: str) -> list[dict[str, str]]:

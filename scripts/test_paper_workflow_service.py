@@ -7,7 +7,6 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -18,7 +17,6 @@ from src.auth_service import create_user
 from src.db import get_db_connection, init_db, save_paper_and_chunks
 from src.job_service import get_job
 from src.team_service import ensure_user_workspace
-
 
 PDF_BYTES = b"%PDF-1.4\n% PaperMate workflow smoke test\n"
 
@@ -207,4 +205,3 @@ def insert_paper(
 
 if __name__ == "__main__":
     main()
-

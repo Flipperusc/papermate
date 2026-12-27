@@ -6,7 +6,6 @@ import hashlib
 import re
 from typing import Any
 
-
 HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$")
 SECTION_HEADING_RE = re.compile(r"^\s{0,3}(#{1,4})\s+(.+?)\s*$")
 LIST_RE = re.compile(r"^\s{0,3}(?:[-*+]\s+|\d+[.)]\s+)")
@@ -32,9 +31,7 @@ def align_markdown_bilingual(
             split_markdown_blocks(translated_markdown),
         )
         if aligned:
-            aligned[0]["alignment_warning"] = (
-                "Section counts differ; fell back to paragraph-order alignment."
-            )
+            aligned[0]["alignment_warning"] = "Section counts differ; fell back to paragraph-order alignment."
             aligned[0]["fallback_mode"] = "paragraph"
         return aligned
 
@@ -59,11 +56,7 @@ def split_markdown_sections(markdown_text: str) -> list[dict[str, Any]]:
     if current:
         sections.append("\n".join(current).strip())
 
-    return [
-        build_block(section, index)
-        for index, section in enumerate(sections, start=1)
-        if section.strip()
-    ]
+    return [build_block(section, index) for index, section in enumerate(sections, start=1) if section.strip()]
 
 
 def split_markdown_blocks(markdown_text: str) -> list[dict[str, Any]]:
@@ -137,11 +130,7 @@ def split_markdown_blocks(markdown_text: str) -> list[dict[str, Any]]:
         index += 1
 
     flush()
-    return [
-        build_block(block, index)
-        for index, block in enumerate(blocks, start=1)
-        if block.strip()
-    ]
+    return [build_block(block, index) for index, block in enumerate(blocks, start=1) if block.strip()]
 
 
 def detect_markdown_block_type(block: str) -> str:

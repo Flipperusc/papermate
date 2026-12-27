@@ -1,37 +1,38 @@
+x-common: &common
+  build: .
+  restart: unless-stopped
+  init: true
+  user: "${PAPERMATE_UID:-10001}:${PAPERMATE_GID:-10001}"
+  env_file:
+    - .env
+  environment:
+    PORT: "8501"
+    APP_ENV: production
+    HOME: /tmp
+    PYTHONUNBUFFERED: "1"
+  volumes:
+    - ./data:/app/data
+    - ./logs:/app/logs
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  stop_grace_period: 30s
+
 services:
   papermate:
-    build: .
+    <<: *common
     container_name: papermate
-    restart: unless-stopped
-    env_file:
-      - .env
-    volumes:
-      - ./data:/app/data
-      - ./logs:/app/logs
-    environment:
-      PYTHONUNBUFFERED: "1"
     ports:
-      - "127.0.0.1:8501:8501"
-    command: >
-      sh -c "python scripts/init_db.py &&
-      streamlit run app.py
-      --server.address=0.0.0.0
-      --server.port=8501
-      --server.headless=true"
+      - "127.0.0.1:${PAPERMATE_HOST_PORT:-8501}:8501"
 
   papermate-worker:
-    build: .
+    <<: *common
     container_name: papermate-worker
-    restart: unless-stopped
-    env_file:
-      - .env
-    volumes:
-      - ./data:/app/data
-      - ./logs:/app/logs
-    environment:
-      PYTHONUNBUFFERED: "1"
+    command: ["python", "scripts/worker.py"]
     healthcheck:
-      disable: true
-    command: >
-      sh -c "python scripts/init_db.py &&
-      python scripts/worker.py"
+      test: ["CMD", "python", "scripts/worker_health.py"]
+      interval: 30s
+      timeout: 8s
+      start_period: 45s
+      retries: 3

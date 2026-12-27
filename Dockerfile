@@ -1,31 +1,36 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-ENV PIP_NO_CACHE_DIR=1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HOME=/home/papermate \
+    APP_ENV=production \
+    PORT=8501
 
 WORKDIR /app
 
-RUN sed -i 's|http://deb.debian.org/debian|https://mirrors.aliyun.com/debian|g' /etc/apt/sources.list.d/debian.sources \
-    && sed -i 's|http://deb.debian.org/debian-security|https://mirrors.aliyun.com/debian-security|g' /etc/apt/sources.list.d/debian.sources
-
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends ca-certificates curl libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 papermate \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin papermate
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    -i https://mirrors.aliyun.com/pypi/simple/ \
-    --trusted-host mirrors.aliyun.com \
-    --default-timeout=120
+COPY requirements.txt requirements.lock ./
+RUN python -m pip install --disable-pip-version-check --default-timeout=120 -c requirements.lock -r requirements.txt \
+    && python -m pip check
 
-COPY . .
+COPY app.py config.py ./
+COPY .streamlit/config.toml ./.streamlit/config.toml
+COPY src/ ./src/
+COPY ui/ ./ui/
+COPY scripts/ ./scripts/
 
-RUN mkdir -p data/uploads data/markdown data/chroma_db data/bm25 logs
+RUN install -d -o papermate -g papermate /app/data /app/logs
 
+USER papermate
 EXPOSE 8501
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD curl -f http://localhost:8501/_stcore/health || exit 1
+HEALTHCHECK --interval=30s --timeout=8s --start-period=35s --retries=3 \
+    CMD curl -fsS --noproxy '*' "http://127.0.0.1:$PORT/_stcore/health" || exit 1
 
-CMD ["sh", "-c", "python scripts/init_db.py && streamlit run app.py --server.address=0.0.0.0 --server.port=${PORT:-8501} --server.headless=true"]
+CMD ["sh", "-c", "python scripts/init_db.py && exec python -m streamlit run app.py --server.address=0.0.0.0 --server.port=$PORT --server.fileWatcherType=none"]

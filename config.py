@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 try:
@@ -15,7 +14,8 @@ try:
 except ImportError:
     pass
 else:
-    load_dotenv(PROJECT_ROOT / ".env")
+    if os.getenv("PAPERMATE_LOAD_DOTENV", "1").lower() not in {"0", "false", "off"}:
+        load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 
 def env_value(name: str, default: str = "") -> str:
@@ -79,7 +79,11 @@ def normalize_provider(value: str) -> str:
     return value.strip().lower().replace("-", "_")
 
 
-@dataclass(frozen=True)
+DATA_ROOT = env_path(("DATA_DIR",), "data")
+LOCAL_ENVIRONMENTS = {"local", "dev", "development", "test"}
+
+
+@dataclass(frozen=True, repr=False)
 class Settings:
     """Runtime settings loaded from environment variables."""
 
@@ -87,17 +91,26 @@ class Settings:
     app_name: str = env_value("PAPERMATE_APP_NAME", "PaperMate")
     app_env: str = env_value("APP_ENV", "local")
     app_password: str = env_value("PAPERMATE_APP_PASSWORD")
+    offline: bool = env_bool("PAPERMATE_OFFLINE")
+    preview: bool = env_bool("PAPERMATE_PREVIEW") and offline and app_env.lower() == "local"
+    allow_registration: bool = env_bool("PAPERMATE_ALLOW_REGISTRATION", app_env.lower() in LOCAL_ENVIRONMENTS)
+    registration_code: str = env_value("PAPERMATE_REGISTRATION_CODE")
+    password_min_length: int = 8 if app_env.lower() in LOCAL_ENVIRONMENTS else 12
+    admin_password: str = env_value("PAPERMATE_ADMIN_PASSWORD", app_password)
+    max_upload_mb: int = min(200, max(1, env_int("PAPERMATE_MAX_UPLOAD_MB", 200)))
     host_port: int = env_int("PAPERMATE_HOST_PORT", 8501)
     log_level: str = first_env(("LOG_LEVEL", "PAPERMATE_LOG_LEVEL"), "INFO")
+    log_max_mb: int = min(256, max(1, env_int("PAPERMATE_LOG_MAX_MB", 10)))
+    log_backups: int = min(20, max(1, env_int("PAPERMATE_LOG_BACKUPS", 4)))
 
     # Paths
-    data_dir: Path = env_path(("DATA_DIR",), "data")
-    upload_dir: Path = env_path(("UPLOAD_DIR", "PAPERMATE_UPLOAD_DIR"), "data/uploads")
-    markdown_dir: Path = env_path(("MARKDOWN_DIR",), "data/markdown")
-    chroma_dir: Path = env_path(("CHROMA_DIR", "PAPERMATE_CHROMA_DIR"), "data/chroma_db")
-    bm25_dir: Path = env_path(("BM25_DIR",), "data/bm25")
+    data_dir: Path = DATA_ROOT
+    upload_dir: Path = env_path(("UPLOAD_DIR", "PAPERMATE_UPLOAD_DIR"), str(DATA_ROOT / "uploads"))
+    markdown_dir: Path = env_path(("MARKDOWN_DIR",), str(DATA_ROOT / "markdown"))
+    chroma_dir: Path = env_path(("CHROMA_DIR", "PAPERMATE_CHROMA_DIR"), str(DATA_ROOT / "chroma_db"))
+    bm25_dir: Path = env_path(("BM25_DIR",), str(DATA_ROOT / "bm25"))
     log_dir: Path = env_path(("LOG_DIR",), "logs")
-    db_path: Path = env_path(("DB_PATH", "PAPERMATE_DB_PATH"), "data/papermate.db")
+    db_path: Path = env_path(("DB_PATH", "PAPERMATE_DB_PATH"), str(DATA_ROOT / "papermate.db"))
 
     # OpenAI-compatible fallback fields kept for existing local setups.
     openai_api_key: str = env_value("OPENAI_API_KEY")
@@ -133,7 +146,7 @@ class Settings:
 
     # PDF-to-Markdown
     pdf_parse_provider: str = normalize_provider(
-        first_env(("PDF_PARSE_PROVIDER", "PAPERMATE_PDF_PARSE_PROVIDER"), "mineru")
+        first_env(("PDF_PARSE_PROVIDER", "PAPERMATE_PDF_PARSE_PROVIDER"), "auto")
     )
     mineru_api_token: str = first_env(("MINERU_API_TOKEN", "MINERU_TOKEN"))
     mineru_base_url: str = env_value("MINERU_BASE_URL", "https://mineru.net")
@@ -144,29 +157,22 @@ class Settings:
     mineru_language: str = env_value("MINERU_LANGUAGE", "en")
     mineru_poll_interval: float = env_float("MINERU_POLL_INTERVAL", 3.0)
     mineru_poll_timeout: int = env_int("MINERU_POLL_TIMEOUT", 600)
-    mineru_output_dir: Path = env_path(("MINERU_OUTPUT_DIR", "MARKDOWN_DIR"), "data/markdown")
+    mineru_output_dir: Path = env_path(("MINERU_OUTPUT_DIR", "MARKDOWN_DIR"), str(DATA_ROOT / "markdown"))
 
     # Embedding
-    embedding_provider: str = normalize_provider(
-        env_value("EMBEDDING_PROVIDER", "zhipu")
-    )
+    embedding_provider: str = normalize_provider(env_value("EMBEDDING_PROVIDER", "zhipu"))
     embedding_api_key: str = first_env(
-        (
-            "EMBEDDING_API_KEY",
-            "ZHIPU_API_KEY",
-            "ZHIPUAI_API_KEY",
-            "BIGMODEL_API_KEY",
-            "OPENAI_API_KEY",
-        )
+        ("EMBEDDING_API_KEY", "ZHIPU_API_KEY", "ZHIPUAI_API_KEY", "BIGMODEL_API_KEY")
+        if embedding_provider in {"zhipu", "bigmodel", "zhipuai", "bigmodel_cn", "zhipu_ai"}
+        else ("EMBEDDING_API_KEY", "OPENAI_API_KEY")
     )
     embedding_base_url: str = first_env(
-        (
-            "EMBEDDING_BASE_URL",
-            "ZHIPU_BASE_URL",
-            "BIGMODEL_BASE_URL",
-            "OPENAI_BASE_URL",
-        ),
-        "https://open.bigmodel.cn/api/paas/v4",
+        ("EMBEDDING_BASE_URL", "ZHIPU_BASE_URL", "BIGMODEL_BASE_URL")
+        if embedding_provider in {"zhipu", "bigmodel", "zhipuai", "bigmodel_cn", "zhipu_ai"}
+        else ("EMBEDDING_BASE_URL", "OPENAI_BASE_URL"),
+        "https://open.bigmodel.cn/api/paas/v4"
+        if embedding_provider in {"zhipu", "bigmodel", "zhipuai", "bigmodel_cn", "zhipu_ai"}
+        else "https://api.openai.com/v1",
     )
     embedding_model: str = env_value("EMBEDDING_MODEL", "embedding-3")
     embedding_dimensions: int = env_int("EMBEDDING_DIMENSIONS", 2048)
@@ -193,6 +199,22 @@ class Settings:
     external_api_max_attempts: int = env_int("EXTERNAL_API_MAX_ATTEMPTS", 2)
     external_api_retry_base_seconds: float = env_float("EXTERNAL_API_RETRY_BASE_SECONDS", 1.0)
     external_api_retry_max_seconds: float = env_float("EXTERNAL_API_RETRY_MAX_SECONDS", 8.0)
+
+    def __post_init__(self) -> None:
+        if self.offline:
+            for key in (
+                "mineru_api_token",
+                "embedding_api_key",
+                "deepseek_api_key",
+                "vlm_api_key",
+                "openai_api_key",
+            ):
+                object.__setattr__(self, key, "")
+            for key in ("rerank_enabled", "translation_enabled", "vlm_enabled"):
+                object.__setattr__(self, key, False)
+            object.__setattr__(self, "pdf_parse_provider", "pymupdf")
+        elif self.pdf_parse_provider == "auto":
+            object.__setattr__(self, "pdf_parse_provider", "mineru" if self.mineru_api_token else "pymupdf")
 
 
 settings = Settings()

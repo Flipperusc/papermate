@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Any
 
@@ -11,11 +12,11 @@ from src.logger import get_logger
 from src.retrieval.bm25_store import BM25Store
 from src.retrieval.constants import RETRIEVAL_INDEX_VERSION
 from src.retrieval.evidence_expander import EvidenceExpander
+from src.retrieval.published import CHANNELS, checked_hits, index_channels
 from src.retrieval.query_planner import QueryPlan, get_rrf_weights, plan_query
 from src.retrieval.reranker import LLMReranker
 from src.retrieval.rrf import reciprocal_rank_fusion
 from src.retrieval.vector_retriever import VectorRetriever
-
 
 logger = get_logger(__name__)
 
@@ -41,6 +42,10 @@ class HybridRetriever:
     ) -> None:
         # vector_store and bm25_searcher are accepted for compatibility with
         # earlier local code; the public API is vector_retriever/bm25_store.
+        self.persisted = all(
+            source is None for source in (vector_retriever, vector_store, bm25_store, bm25_searcher)
+        )
+        self.use_vectors = bool(vector_retriever or vector_store or settings.embedding_api_key)
         self.vector_retriever = vector_retriever or VectorRetriever(vector_store=vector_store)
         self.bm25_store = bm25_store or bm25_searcher or BM25Store()
         self.vector_top_k = max(1, int(vector_top_k or settings.vector_top_k))
@@ -63,8 +68,32 @@ class HybridRetriever:
 
         # Search failures are captured per channel so vector-only or BM25-only
         # retrieval can still answer when the other index is unavailable.
-        vector_results, vector_error = self._safe_vector_search(paper_id, query_plan.vector_query)
-        bm25_results, bm25_error = self._safe_bm25_search(paper_id, query_plan.bm25_query)
+        channels = index_channels(paper_id) if self.persisted else CHANNELS
+        vector_active = self.use_vectors and "vector" in channels
+        keyword_active = "bm25" in channels
+        if not vector_active and not keyword_active:
+            raise AppError(
+                ErrorCode.BM25_INDEX_MISSING, user_message="没有可用的检索通道，请先完成索引或检查模型设置。"
+            )
+        if vector_active and keyword_active:
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="keyword-search") as executor:
+                pending = executor.submit(self._safe_bm25_search, paper_id, query_plan.bm25_query)
+                vector_results, vector_error = self._safe_vector_search(paper_id, query_plan.vector_query)
+                bm25_results, bm25_error = pending.result()
+        elif vector_active:
+            vector_results, vector_error = self._safe_vector_search(paper_id, query_plan.vector_query)
+            bm25_results, bm25_error = [], None
+        else:
+            vector_results, vector_error = [], None
+            bm25_results, bm25_error = self._safe_bm25_search(paper_id, query_plan.bm25_query)
+
+        if self.persisted:
+            # Distinguish a genuine no-hit from a missing or unavailable index.
+            if (not keyword_active or bm25_error) and (not vector_active or vector_error):
+                raise AppError(
+                    ErrorCode.BM25_SEARCH_FAILED, user_message="暂时无法检索这篇论文，请检查索引或重试。"
+                )
+            vector_results, bm25_results = checked_hits(paper_id, vector_results, bm25_results)
 
         available_lists: list[list[dict[str, Any]]] = []
         available_weights: list[float] = []
@@ -81,11 +110,15 @@ class HybridRetriever:
             weights=available_weights if available_lists else None,
         )
         candidate_results = fused_results[: self.rerank_top_k]
-        reranked_results = self.reranker.rerank(
-            query_plan,
-            candidate_results,
-            top_k=self.rerank_top_k,
-        ) if candidate_results else []
+        reranked_results = (
+            self.reranker.rerank(
+                query_plan,
+                candidate_results,
+                top_k=self.rerank_top_k,
+            )
+            if candidate_results
+            else []
+        )
         core_results = reranked_results[: self.final_top_k]
         final_results = self.evidence_expander.expand(paper_id, core_results) if core_results else []
         strategy = self._strategy(vector_results, bm25_results, vector_error, bm25_error)
@@ -141,7 +174,9 @@ class HybridRetriever:
             return self.bm25_store.search(paper_id, query, self.bm25_top_k), None
         except AppError as exc:
             if exc.code == ErrorCode.BM25_INDEX_MISSING:
-                logger.warning("BM25 index missing or stale; falling back to vector search. paper_id=%s", paper_id)
+                logger.warning(
+                    "BM25 index missing or stale; falling back to vector search. paper_id=%s", paper_id
+                )
             else:
                 logger.warning(
                     "BM25 search failed; hybrid retrieval may fallback. paper_id=%s error=%s",
@@ -256,4 +291,4 @@ def _first_value(items: list[dict[str, Any]], key: str) -> Any:
 def _error_message(error: Exception | None) -> str:
     if error is None:
         return ""
-    return str(getattr(error, "user_message", "") or error)
+    return str(getattr(error, "user_message", "") or "该检索通道暂不可用。")

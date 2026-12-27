@@ -25,6 +25,8 @@ class ErrorCode(str, Enum):
     modules can keep importing them while the RAG stack is refactored.
     """
 
+    ENCRYPTED_PDF = "ENCRYPTED_PDF"
+    FILE_TOO_LARGE = "FILE_TOO_LARGE"
     FILE_NOT_PDF = "FILE_NOT_PDF"
     FILE_SAVE_FAILED = "FILE_SAVE_FAILED"
     PDF_TO_MARKDOWN_FAILED = "PDF_TO_MARKDOWN_FAILED"
@@ -64,6 +66,8 @@ class ErrorCode(str, Enum):
 
 
 ERROR_MESSAGES: dict[ErrorCode, str] = {
+    ErrorCode.ENCRYPTED_PDF: "PDF 已加密，请上传可以直接打开的副本。",
+    ErrorCode.FILE_TOO_LARGE: "PDF 超出上传大小限制，请压缩后再试。",
     ErrorCode.FILE_NOT_PDF: "只支持上传 PDF 文件。",
     ErrorCode.EMPTY_FILE: "上传的文件为空，请重新选择 PDF 文件。",
     ErrorCode.FILE_SAVE_FAILED: "文件保存失败，请稍后重试。",

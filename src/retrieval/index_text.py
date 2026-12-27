@@ -29,7 +29,7 @@ def build_enriched_chunk_text(chunk: dict[str, Any]) -> str:
     return "\n".join(part for part in parts if part)
 
 
-def build_bm25_search_text(chunk: dict[str, Any]) -> str:
+def build_bm25_search_text(chunk: dict[str, Any], *, entities: list[str] | None = None) -> str:
     """Return weighted text used for BM25 indexing.
 
     BM25 has no native field weights in this lightweight store, so important
@@ -38,7 +38,8 @@ def build_bm25_search_text(chunk: dict[str, Any]) -> str:
     text = _clean(chunk.get("text"))
     section_title = _clean(chunk.get("section_title"))
     page_num = _clean(chunk.get("page_num"))
-    entities = extract_index_entities(chunk)
+    if entities is None:
+        entities = extract_index_entities(chunk)
 
     weighted_parts: list[str] = []
     if section_title:

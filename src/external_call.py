@@ -7,7 +7,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-
 T = TypeVar("T")
 RETRYABLE_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
 
@@ -73,9 +72,11 @@ def retry_delay_seconds(policy: RetryPolicy, failed_attempt: int) -> float:
 
 def default_should_retry(error: BaseException) -> bool:
     """Return whether an exception looks transient."""
+    if getattr(error, "recoverable", True) is False:
+        return False
     status_code = exception_status_code(error)
     if status_code is None:
-        return True
+        return not isinstance(error, (ValueError, TypeError, KeyError, IndexError))
     return int(status_code) in RETRYABLE_STATUS_CODES
 
 
@@ -100,6 +101,17 @@ def exception_status_code(error: BaseException) -> int | None:
 
 def safe_error_message(error: BaseException, limit: int = 500) -> str:
     """Return a compact error string safe for structured logs."""
-    message = " ".join(str(error or type(error).__name__).split())
+    # Provider error bodies can contain prompts or signed URLs.
+    status = exception_status_code(error)
+    message = type(error).__name__ + (f" HTTP {status}" if status else "")
     return message[: max(1, int(limit))]
 
+
+def release_client(client: Any, logger: Any) -> None:
+    """Release a per-call client even when a provider fails. Never mask the original error."""
+    close = getattr(client, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as exc:
+            logger.warning("Client cleanup failed. error=%s", safe_error_message(exc))

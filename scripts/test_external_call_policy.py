@@ -5,14 +5,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from unittest.mock import MagicMock, patch
+
 import requests
 
 from src.embedding_client import EmbeddingClient
+from src.errors import AppError, EmbeddingError
 from src.external_call import RetryPolicy, call_with_retries, retry_delay_seconds
 from src.llm_client import LLMClient
 from src.vlm_client import QwenVLMClient
@@ -24,6 +26,7 @@ def main() -> None:
     test_openai_embedding_retries_transient_batch_failure()
     test_zhipu_embedding_retries_retryable_http_status()
     test_vlm_client_retries_transient_description_failure()
+    test_incomplete_provider_data()
     print("external call policy tests passed")
 
 
@@ -124,6 +127,44 @@ def test_vlm_client_retries_transient_description_failure() -> None:
     )
     assert description == "红色方块图片"
     assert fake_client.chat.completions.calls == 2
+
+
+def test_incomplete_provider_data() -> None:
+    client = LLMClient(api_key="test-key")
+    for reason in ("length", "content_filter", "tool_calls"):
+        sdk = MagicMock()
+        response = FakeChatResponse("not a complete result")
+        response.choices[0].finish_reason = reason
+        sdk.chat.completions.create.return_value = response
+        with patch.object(client, "_create_client", return_value=sdk):
+            try:
+                client.generate("test")
+            except AppError as exc:
+                assert not exc.recoverable
+            else:
+                raise AssertionError("Truncated or rejected completion was treated as successful")
+        sdk.chat.completions.create.assert_called_once()
+        sdk.close.assert_called_once()
+
+    embed = EmbeddingClient(provider="openai", api_key="test-key")
+    for data in (
+        [(0, [1.0]), (0, [2.0])],
+        [(1, [1.0]), (2, [3.0])],
+        [(0, [1.0])],
+        [(0, [1.0]), (1, [1.0, 2.0])],
+        [(0, [1.0]), (1, [float("nan")])],
+        [(0, [1.0]), (1, [0.0])],
+    ):
+        sdk = MagicMock()
+        sdk.embeddings.create.return_value = FakeEmbeddingResponse([FakeEmbeddingItem(i, v) for i, v in data])
+        with patch.object(embed, "_create_openai_client", return_value=sdk):
+            try:
+                embed.embed(["a", "b"])
+            except EmbeddingError:
+                pass
+            else:
+                raise AssertionError("Malformed embedding batch entered the vector store")
+        sdk.close.assert_called_once()
 
 
 class FakeLogger:

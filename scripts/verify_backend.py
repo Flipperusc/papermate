@@ -10,23 +10,32 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
+from test_support import isolated_env
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 SMOKE_COMMANDS: list[list[str]] = [
-    ["-m", "compileall", "app.py", "config.py", "src", "scripts"],
+    ["-m", "compileall", "-q", "app.py", "config.py", "src", "ui", "scripts"],
     ["scripts/test_architecture_boundaries.py"],
     ["scripts/test_team_schema_migration.py"],
     ["scripts/test_team_permissions_jobs.py"],
     ["scripts/test_worker_runtime.py"],
     ["scripts/test_paper_workflow_service.py"],
+    ["scripts/test_offline_pipeline.py"],
+    ["scripts/test_local_figures.py"],
+    ["scripts/test_access_and_storage.py"],
+    ["scripts/test_backup_runtime.py"],
+    ["scripts/test_library_audit.py"],
+    ["scripts/test_library_search.py"],
     ["scripts/test_study_workflow_service.py"],
     ["scripts/test_external_call_policy.py"],
     ["scripts/test_backend_diagnostics.py"],
+    ["scripts/test_runtime_configuration.py"],
     ["scripts/test_ui_nonblocking_guards.py"],
 ]
 
@@ -45,6 +54,7 @@ DEEP_LOCAL_COMMANDS: list[list[str]] = [
     ["scripts/test_semantic_multimodal_chunker.py"],
     ["scripts/test_mineru_visual_normalization.py"],
     ["scripts/test_source_anchor_navigation.py"],
+    ["scripts/test_model_pipeline.py"],
 ]
 
 
@@ -56,11 +66,14 @@ def main() -> int:
     for index, command in enumerate(commands, start=1):
         label = " ".join([sys.executable, *command])
         print(f"\n[{index}/{len(commands)}] {label}", flush=True)
-        result = subprocess.run(
-            [sys.executable, *command],
-            cwd=PROJECT_ROOT,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="papermate-check-") as temp:
+            result = subprocess.run(
+                [sys.executable, *command],
+                cwd=PROJECT_ROOT,
+                env=isolated_env(Path(temp), offline=False),
+                check=False,
+                timeout=180,
+            )
         if result.returncode != 0:
             print(f"\nFAILED: {label}", file=sys.stderr)
             return result.returncode

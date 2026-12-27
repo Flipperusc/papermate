@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -16,13 +17,14 @@ from scripts import worker
 from src import db as db_module
 from src.auth_service import create_user
 from src.db import get_db_connection, init_db
-from src.job_service import enqueue_job, get_job
+from src.job_service import enqueue_job, get_job, mark_worker_offline, mark_worker_online, online_job_types
 from src.team_service import ensure_user_workspace
 
 
 def main() -> None:
     test_worker_completes_eval_job()
     test_worker_retries_failed_job_with_backoff()
+    test_shutdown_drains_only_active_job()
     print("worker runtime tests passed")
 
 
@@ -68,7 +70,9 @@ def test_worker_retries_failed_job_with_backoff() -> None:
 
         try:
             worker.run_job = flaky_run_job
-            completed = worker.run_worker(once=True, job_types=("eval",), lease_seconds=30)
+            with patch.object(worker.logger, "exception") as logged:
+                completed = worker.run_worker(once=True, job_types=("eval",), lease_seconds=30)
+            logged.assert_called_once()
             assert completed == 1
             retried_job = get_job(job_id)
             assert retried_job["status"] == "queued"
@@ -94,6 +98,32 @@ def test_worker_retries_failed_job_with_backoff() -> None:
             assert finished_job["next_run_at"] is None
         finally:
             worker.run_job = original_run_job
+
+
+def test_shutdown_drains_only_active_job() -> None:
+    with isolated_runtime():
+        user, team, project = create_workspace_user("drain")
+        another = "another-worker"
+        mark_worker_online(("eval",), instance_id=another)
+        first = enqueue_job("eval", user, team, project)
+        stop = threading.Event()
+        queued = []
+        original = worker.run_job
+
+        def interrupt(job):
+            assert job["job_id"] == first
+            queued.append(enqueue_job("eval", user, team, project))
+            stop.set()
+            return original(job)
+
+        with patch.object(worker, "run_job", side_effect=interrupt):
+            assert worker.run_worker(job_types=("eval",), shutdown=stop, limit=2) == 1
+        assert get_job(first)["status"] == "succeeded"
+        assert get_job(queued[0])["status"] == "queued"
+        assert online_job_types() == {"eval"}
+        mark_worker_offline(("eval",), instance_id=another)
+        assert not online_job_types()
+        assert worker.run_worker(job_types=("eval",), shutdown=stop) == 0
 
 
 class isolated_runtime:
@@ -122,4 +152,3 @@ def create_workspace_user(label: str) -> tuple[int, int, int]:
 
 if __name__ == "__main__":
     main()
-

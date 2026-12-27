@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import shutil
 import sqlite3
 import sys
+import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -16,20 +19,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from config import settings
 
-
-CACHE_EXCLUDED_DIRS = {
-    ".git",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".venv",
-    "data",
-    "env",
-    "htmlcov",
-    "logs",
-    "node_modules",
-    "venv",
-}
+PAPER_ID = r"[0-9a-f]{32}"
+UPLOAD_NAME = re.compile(rf"^({PAPER_ID})(?:_.+)?\.pdf$", re.IGNORECASE)
+INDEX_NAME = re.compile(rf"^({PAPER_ID})_(?:payloads\.json|bm25\.pkl)$", re.IGNORECASE)
+OUTPUT_NAME = re.compile(rf"^({PAPER_ID})$", re.IGNORECASE)
+# A new upload is staged before SQLite commit. Ignore all recently changed files.
+GRACE_PERIOD = 3600
 
 
 @dataclass(frozen=True)
@@ -40,6 +35,7 @@ class CleanupItem:
     kind: str
     reason: str
     size_bytes: int
+    modified_ns: int
 
 
 def format_bytes(size_bytes: int) -> str:
@@ -53,181 +49,133 @@ def format_bytes(size_bytes: int) -> str:
     return f"{size_bytes} B"
 
 
-def path_size(path: Path) -> int:
-    """Calculate file or directory size, ignoring files deleted during the walk."""
-    if path.is_file():
-        return path.stat().st_size
-    total = 0
-    for child in path.rglob("*"):
-        if child.is_file():
-            try:
-                total += child.stat().st_size
-            except FileNotFoundError:
-                continue
-    return total
-
-
-def ensure_inside_project(path: Path) -> Path:
-    """Resolve a path and reject anything outside this repository."""
-    resolved = path.resolve()
-    resolved.relative_to(PROJECT_ROOT.resolve())
-    return resolved
-
-
 def load_paper_ids(db_path: Path) -> set[str]:
-    """Read paper ids from SQLite without creating a new database."""
-    if not db_path.exists():
-        return set()
-
-    with sqlite3.connect(db_path) as connection:
-        try:
-            rows = connection.execute("SELECT paper_id FROM papers").fetchall()
-        except sqlite3.OperationalError:
-            return set()
-    return {str(row[0]) for row in rows}
-
-
-def upload_paper_id(path: Path) -> str:
-    """Extract the paper id prefix from uploaded PDF filenames."""
-    return path.stem.split("_", 1)[0]
-
-
-def bm25_paper_id(path: Path) -> str:
-    """Extract the paper id prefix from BM25 index filenames."""
-    return path.name.split("_", 1)[0]
-
-
-def collect_orphan_uploads(paper_ids: set[str]) -> list[CleanupItem]:
-    """Find uploaded files whose generated paper id is absent from SQLite."""
-    upload_dir = settings.upload_dir
-    if not upload_dir.exists():
-        return []
-
-    items: list[CleanupItem] = []
-    for path in upload_dir.iterdir():
-        if path.is_file() and upload_paper_id(path) not in paper_ids:
-            items.append(
-                CleanupItem(
-                    path=path,
-                    kind="upload",
-                    reason="file prefix is not present in papers.paper_id",
-                    size_bytes=path_size(path),
-                )
-            )
-    return items
+    """Refuse to guess when a DB is absent, incomplete, corrupt or newly created."""
+    if not db_path.is_file():
+        raise ValueError("数据库不存在，无法判断哪些文件仍在使用。")
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        if conn.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+            raise ValueError("数据库完整性检查失败，已停止清理。")
+        rows = conn.execute(
+            "SELECT paper_id,save_path,markdown_path,translated_markdown_path FROM papers"
+        ).fetchall()
+    if not rows:
+        raise ValueError("数据库中没有论文记录，无法确认文件归属。")
+    protected = set()
+    for paper_id, *paths in rows:
+        if not paper_id:
+            raise ValueError("发现无效论文记录，已停止清理。")
+        protected.add(str(paper_id).lower())
+        # Legacy databases may reference a directory/filename with a different ID.
+        for path in paths:
+            if path:
+                protected.update(re.findall(PAPER_ID, str(path).lower()))
+    return protected
 
 
-def collect_orphan_output_dirs(paper_ids: set[str]) -> list[CleanupItem]:
-    """Find parsed Markdown/MinerU directories not referenced by SQLite."""
-    items: list[CleanupItem] = []
-    seen_dirs: set[Path] = set()
-    candidates = (
-        ("markdown", settings.markdown_dir),
-        ("mineru", settings.mineru_output_dir),
-    )
-
-    for kind, base_dir in candidates:
-        if not base_dir.exists():
-            continue
-        resolved_base = base_dir.resolve()
-        if resolved_base in seen_dirs:
-            continue
-        seen_dirs.add(resolved_base)
-        for path in base_dir.iterdir():
-            if path.is_dir() and path.name not in paper_ids:
-                items.append(
-                    CleanupItem(
-                        path=path,
-                        kind=kind,
-                        reason="directory name is not present in papers.paper_id",
-                        size_bytes=path_size(path),
-                    )
-                )
-    return items
+def plain_path(path: Path) -> bool:
+    return not path.is_symlink() and path.absolute() == path.resolve()
 
 
-def collect_orphan_bm25_files(paper_ids: set[str]) -> list[CleanupItem]:
-    """Find per-paper BM25 files not referenced by SQLite."""
-    bm25_dir = settings.bm25_dir
-    if not bm25_dir.exists():
-        return []
+def inspect_item(path: Path, kind: str, reason: str) -> CleanupItem | None:
+    """Reject indirect paths and active writes, including within output trees."""
+    try:
+        if not plain_path(path):
+            return None
+        stat = path.stat()
+        size = stat.st_size if path.is_file() else 0
+        cutoff = time.time() - GRACE_PERIOD
+        if kind != "cache" and stat.st_mtime >= cutoff:
+            return None
+        if path.is_dir():
+            for root, directories, files in os.walk(path, onerror=_raise_walk_error):
+                for name in directories + files:
+                    child = Path(root) / name
+                    if not plain_path(child):
+                        return None
+                    info = child.stat()
+                    if kind != "cache" and info.st_mtime >= cutoff:
+                        return None
+                    if child.is_file():
+                        if kind == "cache" and child.suffix not in {".pyc", ".pyo"}:
+                            return None
+                        size += info.st_size
+        return CleanupItem(path, kind, reason, size, stat.st_mtime_ns)
+    except FileNotFoundError:
+        return None
 
-    items: list[CleanupItem] = []
-    for path in bm25_dir.iterdir():
-        if path.is_file() and bm25_paper_id(path) not in paper_ids:
-            items.append(
-                CleanupItem(
-                    path=path,
-                    kind="bm25",
-                    reason="file prefix is not present in papers.paper_id",
-                    size_bytes=path_size(path),
-                )
-            )
-    return items
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
 
 
 def collect_python_cache() -> list[CleanupItem]:
-    """Find Python bytecode caches under the repository."""
+    """Visit only source directories, never data, virtual environments or user folders."""
     items: list[CleanupItem] = []
-    for path in PROJECT_ROOT.rglob("__pycache__"):
-        if path.is_dir() and not is_excluded_cache_path(path):
-            items.append(
-                CleanupItem(
-                    path=path,
-                    kind="cache",
-                    reason="Python bytecode cache",
-                    size_bytes=path_size(path),
-                )
-            )
-    for pattern in ("*.pyc", "*.pyo"):
-        for path in PROJECT_ROOT.rglob(pattern):
-            if (
-                path.is_file()
-                and "__pycache__" not in path.parts
-                and not is_excluded_cache_path(path)
-            ):
-                items.append(
-                    CleanupItem(
-                        path=path,
-                        kind="cache",
-                        reason="Python bytecode cache",
-                        size_bytes=path_size(path),
-                    )
-                )
+    roots = [PROJECT_ROOT / root for root in ("src", "ui", "scripts")]
+    candidates = [PROJECT_ROOT / "__pycache__"]
+    for root in roots:
+        if not root.is_dir() or not plain_path(root):
+            continue
+        for directory, subdirs, _ in os.walk(root):
+            if "__pycache__" in subdirs:
+                candidates.append(Path(directory) / "__pycache__")
+            subdirs[:] = [
+                d
+                for d in subdirs
+                if d != "__pycache__" and not d.startswith(".") and plain_path(Path(directory) / d)
+            ]
+    for path in candidates:
+        if path.is_dir() and (item := inspect_item(path, "cache", "Python bytecode cache")):
+            items.append(item)
     return items
 
 
-def is_excluded_cache_path(path: Path) -> bool:
-    """Return True for cache paths under virtualenvs or runtime stores."""
-    relative_parts = path.resolve().relative_to(PROJECT_ROOT.resolve()).parts
-    return any(part in CACHE_EXCLUDED_DIRS for part in relative_parts)
-
-
-def collect_cleanup_items(include_cache: bool) -> list[CleanupItem]:
-    """Collect all safe cleanup candidates."""
-    paper_ids = load_paper_ids(settings.db_path)
-    items = [
-        *collect_orphan_uploads(paper_ids),
-        *collect_orphan_output_dirs(paper_ids),
-        *collect_orphan_bm25_files(paper_ids),
-    ]
+def collect_cleanup_items(include_cache: bool = False) -> list[CleanupItem]:
+    protected = load_paper_ids(settings.db_path)
+    bases = (
+        ("upload", settings.upload_dir, UPLOAD_NAME),
+        ("bm25", settings.bm25_dir, INDEX_NAME),
+        ("markdown", settings.markdown_dir, OUTPUT_NAME),
+        ("mineru", settings.mineru_output_dir, OUTPUT_NAME),
+    )
+    candidates: dict[Path, CleanupItem] = {}
+    for kind, base, pattern in bases:
+        if not base.is_dir():
+            continue
+        if not plain_path(base) or PROJECT_ROOT.resolve() not in base.resolve().parents:
+            raise ValueError("清理范围必须在项目内，且不能经过链接或重定向目录。")
+        for path in base.iterdir():
+            match = pattern.fullmatch(path.name)
+            if not match or match[1].lower() in protected:
+                continue
+            if kind in {"upload", "bm25"} and not path.is_file():
+                continue
+            if kind in {"markdown", "mineru"} and not path.is_dir():
+                continue
+            if item := inspect_item(path, kind, "generated ID is unreferenced for this database"):
+                candidates[path] = item
     if include_cache:
-        items.extend(collect_python_cache())
+        candidates.update({item.path: item for item in collect_python_cache()})
+    return sorted(candidates.values(), key=lambda item: str(item.path).lower())
 
-    deduped: dict[Path, CleanupItem] = {}
+
+def apply_cleanup(items: list[CleanupItem], include_cache: bool = False) -> int:
+    """Recompute the plan. New candidates are never added during apply."""
+    if not items:
+        return 0
+    current = set(collect_cleanup_items(include_cache))
+    if not set(items).issubset(current):
+        raise ValueError("候选文件或数据库已变化，请重新检查清单。")
     for item in items:
-        resolved = ensure_inside_project(item.path)
-        deduped[resolved] = item
-    return sorted(deduped.values(), key=lambda item: str(item.path).lower())
-
-
-def remove_item(path: Path) -> None:
-    """Remove one file or directory."""
-    resolved = ensure_inside_project(path)
-    if resolved.is_dir():
-        shutil.rmtree(resolved)
-    elif resolved.exists():
-        resolved.unlink()
+        path = item.path
+        if not plain_path(path) or PROJECT_ROOT.resolve() not in path.resolve().parents:
+            raise ValueError("路径已变化，已停止清理。")
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    return len(items)
 
 
 def print_report(items: list[CleanupItem], apply: bool) -> None:
@@ -262,17 +210,19 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     """Run the cleanup audit and optional deletion."""
     args = parse_args()
-    items = collect_cleanup_items(include_cache=args.include_cache)
-    print_report(items, apply=args.apply)
+    try:
+        items = collect_cleanup_items(include_cache=args.include_cache)
+        print_report(items, apply=args.apply)
+        if args.apply:
+            count = apply_cleanup(items, include_cache=args.include_cache)
+            print(f"Removed {count} item(s).")
+        else:
+            print("No files deleted. Use --apply only after reviewing the list.")
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"Cleanup stopped: {exc}", file=sys.stderr)
+        return 2
 
-    if args.apply:
-        for item in items:
-            remove_item(item.path)
-        print("Cleanup complete.")
-    else:
-        print("No files were deleted. Re-run with --apply to delete these items.")
-
-    print("Chroma files are intentionally not cleaned per paper; rebuild the vector store if needed.")
+    print("Chroma is managed separately by the index worker.")
     return 0
 
 

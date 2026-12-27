@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -46,9 +45,7 @@ class BaselineRRFOnlyRetriever:
         vector_results = _safe_search(
             lambda: self.vector_retriever.search(paper_id, question, self.vector_top_k)
         )
-        bm25_results = _safe_search(
-            lambda: self.bm25_store.search(paper_id, expanded_query, self.bm25_top_k)
-        )
+        bm25_results = _safe_search(lambda: self.bm25_store.search(paper_id, expanded_query, self.bm25_top_k))
         result_lists: list[list[dict[str, Any]]] = []
         result_weights: list[float] = []
         if vector_results:
@@ -153,7 +150,12 @@ def evaluate_retriever(name: str, retriever: Any, rows: list[dict[str, Any]]) ->
         expected_ids = set(row["expected_chunk_ids"])
         try:
             retrieval = retriever.retrieve(row["paper_id"], row["question"])
-            results = retrieval.get("core_results") or retrieval.get("final_results") or retrieval.get("chunks") or []
+            results = (
+                retrieval.get("core_results")
+                or retrieval.get("final_results")
+                or retrieval.get("chunks")
+                or []
+            )
         except AppError as exc:
             retrieval = {"strategy": "error", "error": exc.code.value}
             results = []

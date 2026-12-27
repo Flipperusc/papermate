@@ -5,12 +5,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.retrieval.query_planner import plan_query
+from src.retrieval.query_planner import normalize_numbered_entity, plan_query
 
 
 def main() -> None:
@@ -33,6 +32,11 @@ def main() -> None:
     assert any(entity.lower() == "equation 4" for entity in formula_plan.entities)
     assert formula_plan.vector_queries == [formula_plan.normalized_query]
 
+    assert normalize_numbered_entity("Fig. 2.1") == "figure 2.1"
+    assert normalize_numbered_entity("Table IV") == "table 4"
+    assert normalize_numbered_entity("公式（４）") == "equation 4"
+    assert "equation 12" in plan_query("见 Eq. (12) 的推导").entities
+    assert "figure 5" in plan_query("见Ｆｉｇ．５").entities
     print("query planner tests passed")
 
 

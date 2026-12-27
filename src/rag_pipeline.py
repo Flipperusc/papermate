@@ -8,12 +8,12 @@ from typing import Any
 from config import settings
 from src.db import save_qa_log
 from src.errors import AppError, ErrorCode
+from src.evaluation import EvaluationService
 from src.llm_client import DEEPSEEK_CALL_FAILED_MESSAGE, LLMClient
 from src.logger import get_logger
 from src.retrieval.context_builder import build_context
 from src.retrieval.hybrid_retriever import HybridRetriever
 from src.vector_store import VectorStore
-
 
 REFUSAL_ANSWER = "论文原文中没有找到足够依据回答这个问题。"
 
@@ -96,7 +96,9 @@ class RAGPipeline:
         clean_question = question.strip()
         if not clean_question:
             retrieval_debug = self._build_retrieval_debug(None, start_time)
-            qa_id = self._save_qa_log_safely(paper_id, clean_question, REFUSAL_ANSWER, user_id=user_id)
+            qa_id = self._save_qa_log_safely(
+                paper_id, clean_question, REFUSAL_ANSWER, user_id=user_id, retrieval_details=retrieval_debug
+            )
             retrieval_debug["latency_ms"] = _latency_ms(start_time)
             return empty_answer(retrieval_debug=retrieval_debug, qa_id=qa_id)
 
@@ -106,7 +108,13 @@ class RAGPipeline:
             retrieval_debug = self._build_retrieval_debug(retrieval_result, start_time)
 
             if not final_results:
-                qa_id = self._save_qa_log_safely(paper_id, clean_question, REFUSAL_ANSWER, user_id=user_id)
+                qa_id = self._save_qa_log_safely(
+                    paper_id,
+                    clean_question,
+                    REFUSAL_ANSWER,
+                    user_id=user_id,
+                    retrieval_details=retrieval_debug,
+                )
                 retrieval_debug["latency_ms"] = _latency_ms(start_time)
                 return empty_answer(retrieval_debug=retrieval_debug, qa_id=qa_id)
 
@@ -117,7 +125,13 @@ class RAGPipeline:
             retrieval_debug["context_chars"] = len(context_text)
 
             if not context_text or not citations:
-                qa_id = self._save_qa_log_safely(paper_id, clean_question, REFUSAL_ANSWER, user_id=user_id)
+                qa_id = self._save_qa_log_safely(
+                    paper_id,
+                    clean_question,
+                    REFUSAL_ANSWER,
+                    user_id=user_id,
+                    retrieval_details=retrieval_debug,
+                )
                 retrieval_debug["latency_ms"] = _latency_ms(start_time)
                 return empty_answer(retrieval_debug=retrieval_debug, qa_id=qa_id)
 
@@ -129,8 +143,19 @@ class RAGPipeline:
                     user_message=DEEPSEEK_CALL_FAILED_MESSAGE,
                 )
 
-            qa_id = self._save_qa_log_safely(paper_id, clean_question, answer, user_id=user_id)
+            retrieval_debug["citation_check"] = EvaluationService().evaluate_answer(
+                clean_question, answer, context_text, citations=citations
+            )
             citations = _with_legacy_source_ids(citations)
+            retrieval_debug["latency_ms"] = _latency_ms(start_time)
+            qa_id = self._save_qa_log_safely(
+                paper_id,
+                clean_question,
+                answer,
+                user_id=user_id,
+                citations=citations,
+                retrieval_details=retrieval_debug,
+            )
             source_chunks = _build_source_chunks(final_results, citations)
             retrieval_debug["latency_ms"] = _latency_ms(start_time)
 
@@ -142,6 +167,8 @@ class RAGPipeline:
                 "retrieval_details": retrieval_debug,
                 "qa_id": qa_id,
             }
+        except PermissionError:
+            raise
         except AppError:
             logger.exception("RAG answer failed with an application error. paper_id=%s", paper_id)
             raise
@@ -181,19 +208,31 @@ class RAGPipeline:
             "expanded_query": (retrieval_result or {}).get("expanded_query")
             or details.get("expanded_query", ""),
             "weights": (retrieval_result or {}).get("weights") or details.get("weights", []),
-            "vector_top_k": details.get("vector_top_k", getattr(self.retriever, "vector_top_k", settings.vector_top_k)),
-            "bm25_top_k": details.get("bm25_top_k", getattr(self.retriever, "bm25_top_k", settings.bm25_top_k)),
-            "final_top_k": details.get("final_top_k", getattr(self.retriever, "final_top_k", settings.final_top_k)),
+            "vector_top_k": details.get(
+                "vector_top_k", getattr(self.retriever, "vector_top_k", settings.vector_top_k)
+            ),
+            "bm25_top_k": details.get(
+                "bm25_top_k", getattr(self.retriever, "bm25_top_k", settings.bm25_top_k)
+            ),
+            "final_top_k": details.get(
+                "final_top_k", getattr(self.retriever, "final_top_k", settings.final_top_k)
+            ),
             "rrf_k": details.get("rrf_k", getattr(self.retriever, "rrf_k", settings.rrf_k)),
             "rerank_enabled": details.get("rerank_enabled", settings.rerank_enabled),
             "rerank_top_k": details.get("rerank_top_k", settings.rerank_top_k),
             "rerank_source": details.get("rerank_source", ""),
-            "candidate_count": details.get("candidate_count", len((retrieval_result or {}).get("candidate_results", []))),
-            "reranked_hits": details.get("reranked_hits", len((retrieval_result or {}).get("reranked_results", []))),
+            "candidate_count": details.get(
+                "candidate_count", len((retrieval_result or {}).get("candidate_results", []))
+            ),
+            "reranked_hits": details.get(
+                "reranked_hits", len((retrieval_result or {}).get("reranked_results", []))
+            ),
             "core_hits": details.get("core_hits", len((retrieval_result or {}).get("core_results", []))),
             "expanded_neighbors": details.get("expanded_neighbors", 0),
             "index_version": details.get("index_version", ""),
-            "vector_hits": details.get("vector_hits", len((retrieval_result or {}).get("vector_results", []))),
+            "vector_hits": details.get(
+                "vector_hits", len((retrieval_result or {}).get("vector_results", []))
+            ),
             "bm25_hits": details.get("bm25_hits", len((retrieval_result or {}).get("bm25_results", []))),
             "fused_hits": details.get("fused_hits", len((retrieval_result or {}).get("fused_results", []))),
             "final_hits": details.get("final_hits", len((retrieval_result or {}).get("final_results", []))),
@@ -212,9 +251,20 @@ class RAGPipeline:
         question: str,
         answer: str,
         user_id: int | None = None,
+        citations: list[dict[str, Any]] | None = None,
+        retrieval_details: dict[str, Any] | None = None,
     ) -> int | None:
         try:
-            return save_qa_log(paper_id, question, answer, user_id=user_id)
+            return save_qa_log(
+                paper_id,
+                question,
+                answer,
+                user_id=user_id,
+                citations=citations,
+                retrieval_details=retrieval_details,
+            )
+        except PermissionError:
+            raise
         except Exception:
             logger.exception("QA log save failed inside RAG pipeline. paper_id=%s", paper_id)
             return None

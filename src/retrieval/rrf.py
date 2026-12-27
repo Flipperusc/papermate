@@ -8,7 +8,6 @@ from typing import Any
 from src.errors import AppError, ErrorCode
 from src.logger import get_logger
 
-
 logger = get_logger(__name__)
 DEFAULT_SOURCE_NAMES = ["vector", "bm25"]
 

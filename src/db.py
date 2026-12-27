@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 from config import settings
 from src.chunk_metadata import hydrate_chunk_metadata, metadata_json
+from src.qa_records import encode_evidence
 
-
-DB_BUSY_TIMEOUT_MS = 2000
+DB_BUSY_TIMEOUT_MS = 5000
+_INIT_LOCK = threading.RLock()
+_TRANSACTION: ContextVar[sqlite3.Connection | None] = ContextVar("papermate_transaction", default=None)
 _INITIALIZED_DB_PATHS: set[Path] = set()
 
 
@@ -36,14 +42,62 @@ def ensure_data_directories() -> tuple[Path, Path]:
 
 def get_db_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
     """Create a SQLite connection with PaperMate defaults."""
-    ensure_data_directories()
     path = Path(db_path) if db_path is not None else settings.db_path
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
 
     connection = sqlite3.connect(path, factory=ClosingConnection, timeout=DB_BUSY_TIMEOUT_MS / 1000)
     connection.row_factory = sqlite3.Row
     configure_connection(connection)
     return connection
+
+
+@contextmanager
+def read_only_db() -> Iterator[sqlite3.Connection]:
+    """Inspect an existing database without initialization, migration or writes."""
+    path = settings.db_path.resolve()
+    if not path.is_file():
+        raise FileNotFoundError("未找到已有数据库。未创建新的数据库。")
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=DB_BUSY_TIMEOUT_MS / 1000)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA foreign_keys=ON")
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def db_session() -> Iterator[sqlite3.Connection]:
+    """Join an application transaction or open a short independent connection."""
+    connection = _TRANSACTION.get()
+    if connection is not None:
+        yield connection
+    else:
+        with get_db_connection() as own:
+            yield own
+
+
+@contextmanager
+def transaction() -> Iterator[sqlite3.Connection]:
+    """Serialize a short read-modify-write operation across UI and worker processes.
+
+    Nested calls join the outer transaction. Never hold this lock for network
+    requests, file uploads, or model inference.
+    """
+    init_db()
+    active = _TRANSACTION.get()
+    if active is not None:
+        yield active
+        return
+    with get_db_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        token = _TRANSACTION.set(connection)
+        try:
+            yield connection
+        finally:
+            _TRANSACTION.reset(token)
 
 
 def configure_connection(connection: sqlite3.Connection, enable_wal: bool = False) -> None:
@@ -58,19 +112,75 @@ def configure_connection(connection: sqlite3.Connection, enable_wal: bool = Fals
 def db_init_key(db_path: str | Path | None = None) -> Path:
     """Return the normalized key used to track per-process DB initialization."""
     path = Path(db_path) if db_path is not None else settings.db_path
-    return path.resolve()
+    return path.absolute()
 
 
 def init_db(db_path: str | Path | None = None, force: bool = False) -> None:
     """Create PaperMate database tables if they do not already exist."""
     key = db_init_key(db_path)
-    if not force and key in _INITIALIZED_DB_PATHS:
+    if not force and key in _INITIALIZED_DB_PATHS and key.exists():
         return
+    with _INIT_LOCK:
+        if not force and key in _INITIALIZED_DB_PATHS and key.exists():
+            return
+        if db_path is None:
+            ensure_data_directories()
+        _initialize_schema(key)
+        _INITIALIZED_DB_PATHS.add(key)
 
-    with get_db_connection(db_path) as connection:
+
+CARD_LIBRARIES_DDL = """
+CREATE TABLE IF NOT EXISTS card_libraries (
+    library_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    team_id INTEGER,
+    visibility TEXT NOT NULL DEFAULT 'private',
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (team_id) REFERENCES teams (team_id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
+    UNIQUE (user_id, team_id, name)
+);
+"""
+
+LITERATURE_CARDS_DDL = """
+CREATE TABLE IF NOT EXISTS literature_cards (
+    card_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    library_id INTEGER,
+    team_id INTEGER,
+    project_id INTEGER,
+    paper_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    authors TEXT NOT NULL DEFAULT '',
+    year TEXT NOT NULL DEFAULT '',
+    research_field TEXT NOT NULL DEFAULT '',
+    research_question TEXT NOT NULL DEFAULT '',
+    method_summary TEXT NOT NULL DEFAULT '',
+    datasets TEXT NOT NULL DEFAULT '',
+    markdown TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
+    FOREIGN KEY (library_id) REFERENCES card_libraries (library_id) ON DELETE SET NULL,
+    FOREIGN KEY (team_id) REFERENCES teams (team_id) ON DELETE SET NULL,
+    FOREIGN KEY (project_id) REFERENCES projects (project_id) ON DELETE SET NULL,
+    FOREIGN KEY (paper_id) REFERENCES papers (paper_id) ON DELETE CASCADE
+);
+"""
+
+
+def _initialize_schema(key: Path) -> None:
+    with get_db_connection(key) as connection:
         configure_connection(connection, enable_wal=True)
+        # Use a dedicated connection for migrations only. A table rebuild must not
+        # trigger SQLite's implicit DELETE cascades. All DDL and data changes below
+        # are made under one transaction, and application connections enforce FKs.
+        connection.execute("PRAGMA foreign_keys = OFF")
         connection.executescript(
             """
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -111,19 +221,6 @@ def init_db(db_path: str | Path | None = None, force: bool = False) -> None:
                 UNIQUE (team_id, name)
             );
 
-            CREATE TABLE IF NOT EXISTS card_libraries (
-                library_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                team_id INTEGER,
-                visibility TEXT NOT NULL DEFAULT 'private',
-                name TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (team_id) REFERENCES teams (team_id) ON DELETE CASCADE,
-                FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
-                UNIQUE (user_id, team_id, name)
-            );
-
             CREATE TABLE IF NOT EXISTS papers (
                 paper_id TEXT PRIMARY KEY,
                 file_name TEXT NOT NULL,
@@ -136,6 +233,7 @@ def init_db(db_path: str | Path | None = None, force: bool = False) -> None:
                 file_sha256 TEXT NOT NULL DEFAULT '',
                 parse_status TEXT NOT NULL DEFAULT 'succeeded',
                 index_status TEXT NOT NULL DEFAULT 'unknown',
+                index_channels TEXT NOT NULL DEFAULT '',
                 translation_status TEXT NOT NULL DEFAULT 'not_started',
                 parser TEXT NOT NULL DEFAULT '',
                 markdown_path TEXT,
@@ -226,30 +324,6 @@ def init_db(db_path: str | Path | None = None, force: bool = False) -> None:
                 FOREIGN KEY (paper_id) REFERENCES papers (paper_id) ON DELETE SET NULL
             );
 
-            CREATE TABLE IF NOT EXISTS literature_cards (
-                card_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                library_id INTEGER,
-                team_id INTEGER,
-                project_id INTEGER,
-                paper_id TEXT NOT NULL,
-                title TEXT NOT NULL DEFAULT '',
-                authors TEXT NOT NULL DEFAULT '',
-                year TEXT NOT NULL DEFAULT '',
-                research_field TEXT NOT NULL DEFAULT '',
-                research_question TEXT NOT NULL DEFAULT '',
-                method_summary TEXT NOT NULL DEFAULT '',
-                datasets TEXT NOT NULL DEFAULT '',
-                markdown TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
-                FOREIGN KEY (library_id) REFERENCES card_libraries (library_id) ON DELETE SET NULL,
-                FOREIGN KEY (team_id) REFERENCES teams (team_id) ON DELETE SET NULL,
-                FOREIGN KEY (project_id) REFERENCES projects (project_id) ON DELETE SET NULL,
-                FOREIGN KEY (paper_id) REFERENCES papers (paper_id) ON DELETE CASCADE
-            );
-
             CREATE TABLE IF NOT EXISTS jobs (
                 job_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_type TEXT NOT NULL,
@@ -279,34 +353,75 @@ def init_db(db_path: str | Path | None = None, force: bool = False) -> None:
                 FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE SET NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_card_libraries_user_id
-                ON card_libraries (user_id);
+            CREATE TABLE IF NOT EXISTS reader_preferences (
+                user_id INTEGER PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+                size TEXT NOT NULL CHECK(size IN ('small','medium','large')),
+                family TEXT NOT NULL CHECK(family IN ('serif','sans')),
+                tone TEXT NOT NULL CHECK(tone IN ('white','warm')),
+                alignment TEXT NOT NULL CHECK(alignment IN ('section','paragraph'))
+            );
 
-            CREATE INDEX IF NOT EXISTS idx_literature_cards_updated_at
-                ON literature_cards (updated_at DESC);
+            CREATE TABLE IF NOT EXISTS reading_state (
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                paper_id TEXT NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
+                favorite INTEGER NOT NULL DEFAULT 0,
+                pdf_bookmark INTEGER,
+                stage TEXT NOT NULL DEFAULT 'unread',
+                notes TEXT NOT NULL DEFAULT '',
+                revision INTEGER NOT NULL DEFAULT 0,
+                opened_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, paper_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_reading_recent ON reading_state(user_id, opened_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_reading_paper ON reading_state(paper_id);
+            CREATE TABLE IF NOT EXISTS reading_tags (
+                user_id INTEGER NOT NULL,
+                paper_id TEXT NOT NULL,
+                tag_key TEXT NOT NULL,
+                label TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (user_id, paper_id, tag_key),
+                FOREIGN KEY (user_id, paper_id) REFERENCES reading_state(user_id, paper_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_reading_tags ON reading_tags(user_id, tag_key, paper_id);
+            CREATE TABLE IF NOT EXISTS pending_vector_deletes (
+                paper_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_try_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS worker_presence (
+                lane TEXT NOT NULL,
+                instance_id TEXT NOT NULL DEFAULT '',
+                last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (lane, instance_id)
+            );
 
-            CREATE INDEX IF NOT EXISTS idx_literature_cards_paper_id
-                ON literature_cards (paper_id);
             """
         )
+        connection.execute(CARD_LIBRARIES_DDL)
+        connection.execute(LITERATURE_CARDS_DDL)
         ensure_schema_migrations(connection)
-    _INITIALIZED_DB_PATHS.add(key)
 
 
 def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
     """Add new columns for existing local databases."""
+    # The absence of a team column identifies a pre-workspace database. Never
+    # let a later startup reassign an orphan from an already scoped database.
+    pre_team = "team_id" not in {row["name"] for row in connection.execute("PRAGMA table_info(papers)")}
     # This app keeps user data in local SQLite files, so startup migrations must
     # be repeatable and additive instead of assuming a freshly created schema.
-    migrate_literature_cards_allow_duplicates(connection)
     ensure_columns(
         connection,
         "card_libraries",
         {
             "team_id": "INTEGER",
             "visibility": "TEXT NOT NULL DEFAULT 'private'",
+            "created_at": "TEXT",
+            "updated_at": "TEXT",
         },
     )
-    migrate_card_libraries_team_unique(connection)
     ensure_columns(
         connection,
         "papers",
@@ -318,6 +433,7 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
             "file_sha256": "TEXT NOT NULL DEFAULT ''",
             "parse_status": "TEXT NOT NULL DEFAULT 'succeeded'",
             "index_status": "TEXT NOT NULL DEFAULT 'unknown'",
+            "index_channels": "TEXT NOT NULL DEFAULT ''",
             "translation_status": "TEXT NOT NULL DEFAULT 'not_started'",
             "parser": "TEXT NOT NULL DEFAULT ''",
             "markdown_path": "TEXT",
@@ -386,6 +502,7 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
             "method_summary": "TEXT NOT NULL DEFAULT ''",
             "datasets": "TEXT NOT NULL DEFAULT ''",
             "markdown": "TEXT NOT NULL DEFAULT ''",
+            "created_at": "TEXT",
             "updated_at": "TEXT",
         },
     )
@@ -399,6 +516,13 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
             "next_run_at": "TEXT",
             "last_error_code": "TEXT NOT NULL DEFAULT ''",
         },
+    )
+    migrate_card_tables(connection)
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_literature_cards_updated_at ON literature_cards(updated_at DESC)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_literature_cards_paper_id ON literature_cards(paper_id)"
     )
     connection.execute(
         """
@@ -454,292 +578,162 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
             ON jobs (status, lease_expires_at)
         """
     )
-    migrate_legacy_team_scope(connection)
+    if pre_team:
+        migrate_legacy_team_scope(connection)
 
-
-def migrate_card_libraries_team_unique(connection: sqlite3.Connection) -> None:
-    """Replace legacy UNIQUE(user_id, name) with team-scoped uniqueness."""
-    unique_indexes = [
-        dict(row)
-        for row in connection.execute("PRAGMA index_list(card_libraries)").fetchall()
-        if int(row["unique"]) == 1
-    ]
-    needs_migration = False
-    for index in unique_indexes:
-        columns = [
-            row["name"]
-            for row in connection.execute(f"PRAGMA index_info({index['name']})").fetchall()
-        ]
-        if columns == ["user_id", "name"]:
-            needs_migration = True
-            break
-
-    if not needs_migration:
-        return
-
-    connection.commit()
-    connection.execute("PRAGMA foreign_keys = OFF")
-    try:
-        connection.execute("ALTER TABLE card_libraries RENAME TO card_libraries_legacy_unique")
-        connection.execute(
-            """
-            CREATE TABLE card_libraries (
-                library_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                team_id INTEGER,
-                visibility TEXT NOT NULL DEFAULT 'private',
-                name TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (team_id) REFERENCES teams (team_id) ON DELETE CASCADE,
-                FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
-                UNIQUE (user_id, team_id, name)
-            )
-            """
-        )
-        connection.execute(
-            """
-            INSERT INTO card_libraries (
-                library_id,
-                user_id,
-                team_id,
-                visibility,
-                name,
-                created_at,
-                updated_at
-            )
-            SELECT
-                library_id,
-                user_id,
-                team_id,
-                COALESCE(NULLIF(visibility, ''), 'private'),
-                name,
-                COALESCE(created_at, CURRENT_TIMESTAMP),
-                COALESCE(updated_at, created_at, CURRENT_TIMESTAMP)
-            FROM card_libraries_legacy_unique
-            """
-        )
-        connection.execute("DROP TABLE card_libraries_legacy_unique")
-        connection.commit()
-    finally:
-        connection.execute("PRAGMA foreign_keys = ON")
-
-
-def migrate_literature_cards_allow_duplicates(connection: sqlite3.Connection) -> None:
-    """Remove the old one-card-per-paper unique constraint if it exists."""
-    row = connection.execute(
-        """
-        SELECT sql
-        FROM sqlite_master
-        WHERE type = 'table' AND name = 'literature_cards'
-        """
-    ).fetchone()
-    if not row or "paper_id TEXT NOT NULL UNIQUE" not in str(row["sql"]):
-        connection.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_literature_cards_paper_id
-                ON literature_cards (paper_id)
-            """
-        )
-        return
-
-    connection.execute("ALTER TABLE literature_cards RENAME TO literature_cards_old")
-    connection.executescript(
-        """
-        CREATE TABLE literature_cards (
-            card_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            paper_id TEXT NOT NULL,
-            title TEXT NOT NULL DEFAULT '',
-            authors TEXT NOT NULL DEFAULT '',
-            year TEXT NOT NULL DEFAULT '',
-            research_field TEXT NOT NULL DEFAULT '',
-            research_question TEXT NOT NULL DEFAULT '',
-            method_summary TEXT NOT NULL DEFAULT '',
-            datasets TEXT NOT NULL DEFAULT '',
-            markdown TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (paper_id) REFERENCES papers (paper_id) ON DELETE CASCADE
-        );
-
-        INSERT INTO literature_cards (
-            card_id,
-            paper_id,
-            title,
-            authors,
-            year,
-            research_field,
-            research_question,
-            method_summary,
-            datasets,
-            markdown,
-            created_at,
-            updated_at
-        )
-        SELECT
-            card_id,
-            paper_id,
-            title,
-            authors,
-            year,
-            research_field,
-            research_question,
-            method_summary,
-            datasets,
-            markdown,
-            created_at,
-            updated_at
-        FROM literature_cards_old;
-
-        DROP TABLE literature_cards_old;
-
-        CREATE INDEX IF NOT EXISTS idx_literature_cards_updated_at
-            ON literature_cards (updated_at DESC);
-
-        CREATE INDEX IF NOT EXISTS idx_literature_cards_paper_id
-            ON literature_cards (paper_id);
-        """
+    ensure_columns(
+        connection,
+        "users",
+        {
+            "session_version": "INTEGER NOT NULL DEFAULT 1",
+            "login_failures": "INTEGER NOT NULL DEFAULT 0",
+            "locked_until": "TEXT",
+        },
     )
+    ensure_columns(connection, "worker_presence", {"instance_id": "TEXT NOT NULL DEFAULT ''"})
+    ensure_columns(connection, "reading_state", {"pdf_bookmark": "INTEGER"})
+    ensure_columns(
+        connection,
+        "bad_cases",
+        {"feedback_id": "INTEGER REFERENCES feedback(feedback_id) ON DELETE SET NULL"},
+    )
+    ensure_columns(
+        connection,
+        "qa_logs",
+        {"citations_json": "TEXT NOT NULL DEFAULT '[]'", "retrieval_json": "TEXT NOT NULL DEFAULT '{}'"},
+    )
+    for statement in (
+        "CREATE INDEX IF NOT EXISTS idx_feedback_qa ON feedback(qa_log_id, user_id, team_id, feedback_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_feedback_team ON feedback(team_id, created_at DESC, feedback_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_cases_feedback ON bad_cases(feedback_id)",
+        "CREATE INDEX IF NOT EXISTS idx_cases_team ON bad_cases(team_id, status, created_at DESC, bad_case_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_qa_history ON qa_logs(user_id, paper_id, qa_log_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_paper_type ON jobs(paper_id, job_type, status, job_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_jobs_team_status ON jobs(team_id, status, job_id)",
+        "CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(user_id, team_id)",
+        "CREATE INDEX IF NOT EXISTS idx_papers_team_digest ON papers(team_id, file_sha256, project_id)",
+        "CREATE INDEX IF NOT EXISTS idx_papers_recent ON papers(team_id, project_id, updated_at DESC, created_at DESC, paper_id)",
+    ):
+        connection.execute(statement)
+
+
+def _unique_keys(conn: sqlite3.Connection, table: str) -> dict[str, tuple[str, ...]]:
+    return {
+        index[0]: tuple(
+            row[0]
+            for row in conn.execute("SELECT name FROM pragma_index_info(?) ORDER BY seqno", (index[0],))
+        )
+        for index in conn.execute(
+            "SELECT name FROM pragma_index_list(?) WHERE [unique]=1 AND partial=0", (table,)
+        )
+    }
+
+
+def _replace_card_table(conn: sqlite3.Connection, table: str, ddl: str) -> None:
+    """Copy all known columns and preserve row IDs without renaming the old parent."""
+    temporary = table + "_migration"
+    # Only the two constant table definitions in this module are accepted.
+    if (table, ddl) not in {
+        ("card_libraries", CARD_LIBRARIES_DDL),
+        ("literature_cards", LITERATURE_CARDS_DDL),
+    }:
+        raise ValueError("Unsupported migration")
+    conn.execute(ddl.replace(f"IF NOT EXISTS {table}", temporary, 1))
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    target = [row["name"] for row in conn.execute(f"PRAGMA table_info({temporary})")]
+    if existing != set(target):
+        raise sqlite3.IntegrityError(f"{table} has an unrecognized schema. Original table retained.")
+    # Keep custom indexes and triggers, except for named versions of the
+    # obsolete uniqueness rules which this migration specifically retires.
+    obsolete = ("user_id", "name") if table == "card_libraries" else ("paper_id",)
+    unique = _unique_keys(conn, table)
+    extra = [
+        row["sql"]
+        for row in conn.execute(
+            "SELECT name, type, sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('trigger','index') AND sql IS NOT NULL",
+            (table,),
+        )
+        if row["type"] != "index" or unique.get(row["name"]) != obsolete
+    ]
+    columns = ", ".join(target)
+    expressions = {
+        "created_at": "COALESCE(created_at, CURRENT_TIMESTAMP)",
+        "updated_at": "COALESCE(updated_at, created_at, CURRENT_TIMESTAMP)",
+        "visibility": "COALESCE(NULLIF(visibility, ''), 'private')",
+    }
+    values = ", ".join(expressions.get(name, name) for name in target)
+    conn.execute(f"INSERT INTO {temporary} ({columns}) SELECT {values} FROM {table}")
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {temporary} RENAME TO {table}")
+    for definition in extra:
+        conn.execute(definition)
+
+
+def migrate_card_tables(connection: sqlite3.Connection) -> None:
+    """Repair pre-team unique keys and references left by the old rename-first migration."""
+    old_libraries = ("user_id", "name") in _unique_keys(connection, "card_libraries").values()
+    old_cards = ("paper_id",) in _unique_keys(connection, "literature_cards").values()
+    references = {
+        row["from"]: row["table"] for row in connection.execute("PRAGMA foreign_key_list(literature_cards)")
+    }
+    if old_libraries:
+        _replace_card_table(connection, "card_libraries", CARD_LIBRARIES_DDL)
+    if old_cards or references.get("library_id") != "card_libraries":
+        _replace_card_table(connection, "literature_cards", LITERATURE_CARDS_DDL)
+    for name in ("card_libraries", "literature_cards"):
+        if (
+            old_libraries or old_cards or references.get("library_id") != "card_libraries"
+        ) and connection.execute(f"PRAGMA foreign_key_check({name})").fetchone():
+            raise sqlite3.IntegrityError(f"Unresolved references in {name}. Migration rolled back.")
 
 
 def migrate_legacy_team_scope(connection: sqlite3.Connection) -> None:
-    """Move pre-team local data into the first user's default team/project."""
-    first_user = connection.execute(
-        """
-        SELECT user_id, username
-        FROM users
-        ORDER BY user_id ASC
-        LIMIT 1
-        """
-    ).fetchone()
-    if not first_user:
+    """Only assign legacy records to their known owner, or the sole original account."""
+    users = connection.execute("SELECT user_id, username FROM users ORDER BY user_id").fetchall()
+    if not users:
         return
-
-    user_id = int(first_user["user_id"])
-    username = str(first_user["username"])
-    team = connection.execute(
-        """
-        SELECT t.team_id
-        FROM teams t
-        JOIN team_members m ON m.team_id = t.team_id
-        WHERE m.user_id = ? AND m.role = 'owner'
-        ORDER BY t.team_id ASC
-        LIMIT 1
-        """,
-        (user_id,),
-    ).fetchone()
-    if team:
-        team_id = int(team["team_id"])
-    else:
-        cursor = connection.execute(
-            """
-            INSERT INTO teams (name, owner_user_id)
-            VALUES (?, ?)
-            """,
-            (f"{username} 的团队", user_id),
-        )
-        team_id = int(cursor.lastrowid)
+    if "user_id" in {row["name"] for row in connection.execute("PRAGMA table_info(papers)")}:
         connection.execute(
-            """
-            INSERT OR IGNORE INTO team_members (team_id, user_id, role)
-            VALUES (?, ?, 'owner')
-            """,
-            (team_id, user_id),
+            "UPDATE papers SET owner_user_id = COALESCE(owner_user_id, user_id) WHERE team_id IS NULL"
         )
-
-    connection.execute(
-        """
-        INSERT OR IGNORE INTO team_members (team_id, user_id, role)
-        VALUES (?, ?, 'owner')
-        """,
-        (team_id, user_id),
-    )
-
-    project = connection.execute(
-        """
-        SELECT project_id
-        FROM projects
-        WHERE team_id = ?
-        ORDER BY project_id ASC
-        LIMIT 1
-        """,
-        (team_id,),
-    ).fetchone()
-    if project:
-        project_id = int(project["project_id"])
-    else:
-        cursor = connection.execute(
-            """
-            INSERT INTO projects (team_id, name, created_by_user_id)
-            VALUES (?, '默认项目', ?)
-            """,
-            (team_id, user_id),
+    sole_user = len(users) == 1
+    for user in users:
+        uid = int(user["user_id"])
+        # A new personal team avoids silently sharing pre-team records with
+        # collaborators from a partially upgraded deployment.
+        team_id = connection.execute(
+            "INSERT INTO teams (name, owner_user_id) VALUES (?, ?)", (f"{user['username']} 的团队", uid)
+        ).lastrowid
+        connection.execute(
+            "INSERT INTO team_members (team_id, user_id, role) VALUES (?, ?, 'owner')", (team_id, uid)
         )
-        project_id = int(cursor.lastrowid)
-
-    connection.execute(
-        """
-        UPDATE papers
-        SET
-            owner_user_id = COALESCE(owner_user_id, ?),
-            team_id = COALESCE(team_id, ?),
-            project_id = COALESCE(project_id, ?),
-            visibility = COALESCE(NULLIF(visibility, ''), 'team'),
-            parse_status = COALESCE(NULLIF(parse_status, ''), 'succeeded'),
-            index_status = COALESCE(NULLIF(index_status, ''), 'unknown'),
-            translation_status = COALESCE(NULLIF(translation_status, ''), 'not_started'),
-            updated_at = COALESCE(updated_at, created_at, CURRENT_TIMESTAMP)
-        WHERE team_id IS NULL
-        """,
-        (user_id, team_id, project_id),
-    )
-    connection.execute(
-        """
-        UPDATE card_libraries
-        SET team_id = COALESCE(team_id, ?)
-        WHERE team_id IS NULL
-        """,
-        (team_id,),
-    )
-    connection.execute(
-        """
-        UPDATE literature_cards
-        SET
-            user_id = COALESCE(user_id, ?),
-            team_id = COALESCE(
-                team_id,
-                (SELECT team_id FROM papers WHERE papers.paper_id = literature_cards.paper_id),
-                ?
-            ),
-            project_id = COALESCE(
-                project_id,
-                (SELECT project_id FROM papers WHERE papers.paper_id = literature_cards.paper_id),
-                ?
+        project_id = connection.execute(
+            "INSERT INTO projects (team_id, name, created_by_user_id) VALUES (?, '默认项目', ?)",
+            (team_id, uid),
+        ).lastrowid
+        connection.execute(
+            """UPDATE papers SET owner_user_id = ?, team_id = ?, project_id = ?,
+               visibility = COALESCE(NULLIF(visibility, ''), 'team'),
+               parse_status = COALESCE(NULLIF(parse_status, ''), 'succeeded'),
+               index_status = COALESCE(NULLIF(index_status, ''), 'unknown'),
+               translation_status = COALESCE(NULLIF(translation_status, ''), 'not_started'),
+               updated_at = COALESCE(updated_at, created_at, CURRENT_TIMESTAMP)
+               WHERE team_id IS NULL AND (owner_user_id = ? OR (owner_user_id IS NULL AND ?))""",
+            (uid, team_id, project_id, uid, sole_user),
+        )
+        connection.execute(
+            "UPDATE card_libraries SET team_id = ? WHERE team_id IS NULL AND user_id = ?",
+            (team_id, uid),
+        )
+        for table in ("literature_cards", "qa_logs", "feedback", "bad_cases"):
+            connection.execute(
+                f"""UPDATE {table} SET user_id = ?, team_id = ?, project_id = ?
+                    WHERE team_id IS NULL AND (user_id = ? OR (user_id IS NULL AND ?))
+                    AND (paper_id IS NULL OR EXISTS (
+                        SELECT 1 FROM papers p WHERE p.paper_id = {table}.paper_id AND p.team_id = ?
+                    ))""",
+                (uid, team_id, project_id, uid, sole_user, team_id),
             )
-        WHERE team_id IS NULL
-        """,
-        (user_id, team_id, project_id),
-    )
-    for table_name in ("qa_logs", "feedback", "bad_cases"):
-        connection.execute(
-            f"""
-            UPDATE {table_name}
-            SET
-                user_id = COALESCE(user_id, ?),
-                team_id = COALESCE(
-                    team_id,
-                    (SELECT team_id FROM papers WHERE papers.paper_id = {table_name}.paper_id),
-                    ?
-                ),
-                project_id = COALESCE(
-                    project_id,
-                    (SELECT project_id FROM papers WHERE papers.paper_id = {table_name}.paper_id),
-                    ?
-                )
-            WHERE team_id IS NULL
-            """,
-            (user_id, team_id, project_id),
-        )
 
 
 def ensure_columns(
@@ -749,8 +743,7 @@ def ensure_columns(
 ) -> None:
     """Ensure columns exist on a SQLite table."""
     existing_columns = {
-        row["name"]
-        for row in connection.execute(f"PRAGMA table_info({table_name})").fetchall()
+        row["name"] for row in connection.execute(f"PRAGMA table_info({table_name})").fetchall()
     }
     for column_name, column_sql in columns.items():
         if column_name not in existing_columns:
@@ -761,7 +754,7 @@ def save_paper_and_chunks(paper: dict[str, Any], chunks: list[dict[str, Any]]) -
     """Persist one paper and its generated chunks in a single transaction."""
     init_db()
 
-    with get_db_connection() as connection:
+    with db_session() as connection:
         connection.execute(
             """
             INSERT INTO papers (
@@ -798,6 +791,7 @@ def save_paper_and_chunks(paper: dict[str, Any], chunks: list[dict[str, Any]]) -
                 file_sha256 = excluded.file_sha256,
                 parse_status = excluded.parse_status,
                 index_status = excluded.index_status,
+                index_channels = excluded.index_channels,
                 translation_status = excluded.translation_status,
                 parser = excluded.parser,
                 markdown_path = excluded.markdown_path,
@@ -873,40 +867,53 @@ def save_qa_log(
     user_id: int | None = None,
     team_id: int | None = None,
     project_id: int | None = None,
+    citations: list[dict[str, Any]] | None = None,
+    retrieval_details: dict[str, Any] | None = None,
 ) -> int:
     """Persist one question-answer record and return its id."""
-    init_db()
-
-    with get_db_connection() as connection:
-        if team_id is None or project_id is None:
-            row = connection.execute(
-                """
-                SELECT team_id, project_id
-                FROM papers
-                WHERE paper_id = ?
-                """,
-                (paper_id,),
-            ).fetchone()
-            if row:
-                team_id = team_id if team_id is not None else row["team_id"]
-                project_id = project_id if project_id is not None else row["project_id"]
+    references, metrics = encode_evidence(citations, retrieval_details)
+    with transaction() as connection:
+        row = connection.execute(
+            """SELECT p.team_id, p.project_id, m.role FROM papers p
+               LEFT JOIN team_members m ON m.team_id = p.team_id AND m.user_id = ?
+               WHERE p.paper_id = ?""",
+            (user_id, paper_id),
+        ).fetchone()
+        if not row or (user_id is not None and row["role"] not in {"owner", "admin", "editor"}):
+            raise PermissionError("论文已删除或当前用户不再有提问权限。")
+        if team_id not in {None, row["team_id"]} or project_id not in {None, row["project_id"]}:
+            raise PermissionError("论文与问答所属的团队或项目不一致。")
+        team_id, project_id = row["team_id"], row["project_id"]
         cursor = connection.execute(
             """
-            INSERT INTO qa_logs (paper_id, user_id, team_id, project_id, question, answer)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO qa_logs (paper_id, user_id, team_id, project_id, question, answer, citations_json, retrieval_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (paper_id, user_id, team_id, project_id, question, answer),
+            (
+                paper_id,
+                user_id,
+                team_id,
+                project_id,
+                question,
+                answer,
+                references,
+                metrics,
+            ),
         )
         return int(cursor.lastrowid)
 
 
-def get_paper_chunks(paper_id: str) -> list[dict[str, Any]]:
+def get_paper_chunks(paper_id: str, indices: set[int] | None = None) -> list[dict[str, Any]]:
     """Return chunks for a paper ordered by chunk index."""
     init_db()
 
-    with get_db_connection() as connection:
+    if indices is not None and not indices:
+        return []
+    params = [paper_id, *(sorted(indices) if indices else [])]
+    clause = "AND chunk_index IN (" + ",".join("?" for _ in indices) + ")" if indices else ""
+    with db_session() as connection:
         rows = connection.execute(
-            """
+            f"""
             SELECT
                 chunk_id,
                 paper_id,
@@ -919,9 +926,10 @@ def get_paper_chunks(paper_id: str) -> list[dict[str, Any]]:
                 tables_json
             FROM chunks
             WHERE paper_id = ?
+            {clause}
             ORDER BY chunk_index ASC
             """,
-            (paper_id,),
+            params,
         ).fetchall()
 
     return [hydrate_chunk_metadata(dict(row)) for row in rows]

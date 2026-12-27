@@ -9,7 +9,6 @@ from src.errors import AppError, ErrorCode
 from src.logger import get_logger
 from src.vector_store import VectorStore
 
-
 logger = get_logger(__name__)
 
 
@@ -24,7 +23,9 @@ class VectorRetriever:
         try:
             vector_store = self.vector_store or VectorStore()
             matches = vector_store.search(paper_id=paper_id, query=query, top_k=top_k)
-            return [self._normalize_match(match, rank, paper_id) for rank, match in enumerate(matches, start=1)]
+            return [
+                self._normalize_match(match, rank, paper_id) for rank, match in enumerate(matches, start=1)
+            ]
         except Exception as exc:
             logger.exception("Vector retrieval failed. paper_id=%s", paper_id)
             detail = str(exc)

@@ -14,7 +14,6 @@ from src.embedding_client import EmbeddingClient
 from src.logger import get_logger
 from src.vlm_client import QwenVLMClient
 
-
 CHUNKER_VERSION = "semantic-multimodal-v2-qwen-vlm"
 DEFAULT_CHUNK_SIZE = 512
 DEFAULT_OVERLAP = 100
@@ -58,16 +57,12 @@ SECTION_ALIASES = {
 SECTION_PREFIXES = sorted(SECTION_ALIASES, key=len, reverse=True)
 SECTION_PREFIX_PATTERN = re.compile(
     r"^(?P<prefix>(?:\d+(?:\.\d+)*[\.)]?\s*|[ivxlcdm]+[\.)]\s*|[ivxlcdm]+\s+)?)"
-    r"(?P<title>"
-    + "|".join(re.escape(title) for title in SECTION_PREFIXES)
-    + r")"
+    r"(?P<title>" + "|".join(re.escape(title) for title in SECTION_PREFIXES) + r")"
     r"(?P<sep>\s*[:.\-\u2013\u2014]?\s+|\s*[:.\-\u2013\u2014]\s*|$)"
     r"(?P<body>.*)$",
     flags=re.IGNORECASE,
 )
-GENERIC_NUMBERED_HEADING_PATTERN = re.compile(
-    r"^(?P<number>\d+(?:\.\d+)*)(?:[\.)])?\s+(?P<title>.+)$"
-)
+GENERIC_NUMBERED_HEADING_PATTERN = re.compile(r"^(?P<number>\d+(?:\.\d+)*)(?:[\.)])?\s+(?P<title>.+)$")
 NUMERIC_ONLY_HEADING_PATTERN = re.compile(r"^\d+(?:\.\d+)*$")
 GENERIC_HEADING_REJECT_PREFIXES = (
     "arxiv",
@@ -274,7 +269,9 @@ def chunk_pages(
 ) -> list[dict[str, Any]]:
     """Split parsed PDF pages/elements into semantic multimodal chunks."""
     safe_chunk_size = max(1, int(chunk_size or settings.rag_chunk_size or DEFAULT_CHUNK_SIZE))
-    safe_overlap = max(0, min(int(overlap if overlap is not None else settings.rag_chunk_overlap), safe_chunk_size // 2))
+    safe_overlap = max(
+        0, min(int(overlap if overlap is not None else settings.rag_chunk_overlap), safe_chunk_size // 2)
+    )
     row_chunk_size = max(1, int(table_large_row_chunk_size or settings.table_large_row_chunk_size))
     column_group_size = max(1, int(table_wide_column_group_size or settings.table_wide_column_group_size))
     source_elements = elements if elements is not None else elements_from_pages(pages or [])
@@ -433,7 +430,9 @@ def chunk_elements(
             text_buffer.append(paragraph)
 
     flush_text_buffer()
-    return [renumber_chunk(chunk, index, paper_id) for index, chunk in enumerate(chunks) if chunk["text"].strip()]
+    return [
+        renumber_chunk(chunk, index, paper_id) for index, chunk in enumerate(chunks) if chunk["text"].strip()
+    ]
 
 
 def elements_from_pages(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -466,14 +465,18 @@ def semantic_text_chunks(
     if len(sentences) == 1:
         return pack_sentence_segments([[sentences[0]]], chunk_size, overlap)
 
+    if embedding_client is None and (
+        not settings.embedding_api_key or settings.rag_chunk_strategy in {"local", "sentence"}
+    ):
+        return pack_sentence_segments([sentences], chunk_size, overlap)
+
     client = embedding_client or EmbeddingClient()
     embeddings = client.embed(sentences)
     if len(embeddings) != len(sentences):
         raise ValueError("embedding count does not match sentence count")
 
     similarities = [
-        cosine_similarity(embeddings[index], embeddings[index + 1])
-        for index in range(len(embeddings) - 1)
+        cosine_similarity(embeddings[index], embeddings[index + 1]) for index in range(len(embeddings) - 1)
     ]
     if not similarities:
         return pack_sentence_segments([sentences], chunk_size, overlap)
@@ -558,7 +561,7 @@ def cosine_similarity(left: list[float], right: list[float]) -> float:
     """Return cosine similarity for two embedding vectors."""
     if not left or not right or len(left) != len(right):
         return 0.0
-    dot = sum(float(a) * float(b) for a, b in zip(left, right))
+    dot = sum(float(a) * float(b) for a, b in zip(left, right, strict=True))
     left_norm = math.sqrt(sum(float(value) * float(value) for value in left))
     right_norm = math.sqrt(sum(float(value) * float(value) for value in right))
     if left_norm <= 0 or right_norm <= 0:
@@ -691,7 +694,11 @@ def table_element_chunks(
     rows = parse_table_rows(str(element.get("table_body") or ""))
     caption = str(element.get("caption") or "")
     if not rows:
-        text = "\n".join(part for part in [f"Table: {caption}" if caption else "", str(element.get("table_body") or "")] if part)
+        text = "\n".join(
+            part
+            for part in [f"Table: {caption}" if caption else "", str(element.get("table_body") or "")]
+            if part
+        )
         return [
             make_table_chunk(
                 paper_id,
@@ -913,11 +920,7 @@ def find_category_column(header: list[str], data_rows: list[list[str]]) -> int |
     if row_count <= 0:
         return None
     for index, _name in enumerate(header):
-        values = [
-            row[index].strip()
-            for row in data_rows
-            if index < len(row) and row[index].strip()
-        ]
+        values = [row[index].strip() for row in data_rows if index < len(row) and row[index].strip()]
         if not values:
             continue
         unique_values = set(values)

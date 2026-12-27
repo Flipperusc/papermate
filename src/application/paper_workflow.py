@@ -7,12 +7,15 @@ scheduling while remaining independent of Streamlit session state.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from src.db import ensure_data_directories, save_paper_and_chunks
+from config import settings
+from src.db import ensure_data_directories, save_paper_and_chunks, transaction
 from src.errors import ErrorCode, UploadError
+from src.files import atomic_writer
 from src.job_service import enqueue_job, latest_job_for_paper
 from src.paper_service import (
     file_sha256,
@@ -21,10 +24,28 @@ from src.paper_service import (
     get_accessible_paper,
     update_paper_status,
 )
-
+from src.team_service import get_project, require_team_role
 
 ACTIVE_JOB_STATUSES = {"queued", "running"}
-DUPLICATE_PARSE_STATUSES = ("succeeded", "running", "queued", "failed")
+
+
+def validate_upload(file_name: str, file_bytes: bytes) -> str:
+    """Validate before taking a write lock or touching any files."""
+    original = Path(file_name.replace("\\", "/")).name
+    original = re.sub(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", "", original).strip()
+    if not file_bytes:
+        raise UploadError(ErrorCode.EMPTY_FILE)
+    if len(file_bytes) > settings.max_upload_mb * 1024 * 1024:
+        raise UploadError(ErrorCode.FILE_TOO_LARGE)
+    if Path(original).suffix.lower() != ".pdf" or not re.search(rb"%PDF-\d\.\d", file_bytes[:1024]):
+        raise UploadError(ErrorCode.FILE_NOT_PDF)
+    return original if len(original) <= 240 else original[:236] + ".pdf"
+
+
+def _check_destination(user_id: int, team_id: int, project_id: int | None) -> None:
+    require_team_role(user_id, team_id, "editor")
+    if project_id is not None and not get_project(project_id, user_id, team_id):
+        raise PermissionError("当前团队无法访问这个项目。")
 
 
 def save_pdf_upload(
@@ -34,19 +55,15 @@ def save_pdf_upload(
     file_digest: str | None = None,
 ) -> dict[str, Any]:
     """Validate and save uploaded PDF bytes to the configured upload directory."""
-    original_name = Path(file_name).name
-    if Path(original_name).suffix.lower() != ".pdf":
-        raise UploadError(ErrorCode.INVALID_FILE_TYPE)
-    if not file_bytes:
-        raise UploadError(ErrorCode.EMPTY_FILE)
-
+    original_name = validate_upload(file_name, file_bytes)
     paper_id = uuid4().hex
     digest = file_digest or file_sha256(file_bytes)
 
     try:
         upload_dir, _ = ensure_data_directories()
-        save_path = upload_dir / f"{paper_id}_{original_name}"
-        save_path.write_bytes(file_bytes)
+        save_path = upload_dir / f"{paper_id}.pdf"
+        with atomic_writer(save_path, binary=True) as file:
+            file.write(file_bytes)
     except OSError as exc:
         raise UploadError(ErrorCode.SAVE_FAILED, detail=str(exc)) from exc
 
@@ -60,6 +77,7 @@ def save_pdf_upload(
     }
 
 
+@transaction()
 def queue_index_build_for_paper(
     paper_id: str,
     *,
@@ -106,6 +124,7 @@ def queue_index_build_for_paper(
     }
 
 
+@transaction()
 def queue_upload_processing_pipeline(
     paper: dict[str, Any],
     *,
@@ -118,6 +137,10 @@ def queue_upload_processing_pipeline(
     if not paper_id or team_id <= 0:
         raise ValueError("paper metadata is missing paper_id or team_id")
 
+    current = get_accessible_paper(paper_id, user_id, minimum_role="editor")
+    if not current or current["team_id"] != team_id:
+        raise PermissionError("没有找到当前论文或无权创建任务。")
+    paper = current
     parse_status = str(paper.get("parse_status") or "").strip().lower()
     index_status = str(paper.get("index_status") or "").strip().lower()
 
@@ -156,7 +179,7 @@ def queue_upload_processing_pipeline(
     index_job_id: int | None = None
     index_job_status = ""
     index_reused = False
-    should_queue_index = parse_needed or index_status != "succeeded"
+    should_queue_index = parse_needed or index_status not in {"succeeded", "partial"}
 
     if latest_index_status in ACTIVE_JOB_STATUSES:
         index_job_id = int(latest_index_job["job_id"])
@@ -200,70 +223,67 @@ def save_uploaded_pdf_to_library(
     include_images: bool = False,
 ) -> dict[str, Any]:
     """Save an uploaded PDF record and queue its processing pipeline."""
+    _check_destination(user_id, team_id, project_id)
+    validate_upload(file_name, file_bytes)
     digest = file_sha256(file_bytes)
-    existing_paper = find_team_paper_by_hash(
-        team_id,
-        digest,
-        statuses=DUPLICATE_PARSE_STATUSES,
-    )
-    if existing_paper:
-        pipeline = queue_upload_processing_pipeline(
-            existing_paper,
-            user_id=user_id,
-            include_images=include_images,
-        )
-        refreshed_paper = get_accessible_paper(str(existing_paper["paper_id"]), user_id)
-        return upload_result(
-            paper=refreshed_paper or existing_paper,
-            pipeline=pipeline,
-            reused=True,
-            signature=signature,
-        )
 
-    saved_file = save_pdf_upload(file_name, file_bytes, file_digest=digest)
-    save_paper_and_chunks(
-        {
-            "paper_id": saved_file["paper_id"],
-            "file_name": saved_file["file_name"],
-            "file_size_bytes": saved_file["file_size_bytes"],
-            "save_path": saved_file["save_path"],
-            "owner_user_id": user_id,
-            "team_id": team_id,
-            "project_id": project_id,
-            "file_sha256": saved_file.get("file_sha256", digest),
-            "parse_status": "not_started",
-            "index_status": "unknown",
-            "translation_status": "not_started",
-            "page_count": 0,
-            "total_chars": 0,
-        },
-        [],
-    )
-    paper = get_accessible_paper(saved_file["paper_id"], user_id)
-    if not paper:
-        raise RuntimeError("saved paper is not accessible after upload")
+    def lookup() -> dict[str, Any] | None:
+        return find_team_paper_by_hash(team_id, digest, project_id=project_id, match_project=True)
 
-    pipeline = queue_upload_processing_pipeline(
-        paper,
-        user_id=user_id,
-        include_images=include_images,
-    )
-    paper = get_accessible_paper(saved_file["paper_id"], user_id) or paper
-    return upload_result(
-        paper=paper,
-        pipeline=pipeline,
-        reused=False,
-        signature=signature,
-    )
+    # Write outside the transaction. A competing upload may win between
+    # the two lookups, in which case only our own staged copy is discarded.
+    staged = None
+    committed = False
+    try:
+        if not lookup():
+            staged = save_pdf_upload(file_name, file_bytes, file_digest=digest)
+        with transaction():
+            _check_destination(user_id, team_id, project_id)
+            existing = lookup()
+            if existing:
+                paper_id = existing["paper_id"]
+            else:
+                if not staged:
+                    raise ValueError("论文刚刚被移除，请重新上传。")
+                paper_id = staged["paper_id"]
+                save_paper_and_chunks(
+                    {
+                        **staged,
+                        "owner_user_id": user_id,
+                        "team_id": team_id,
+                        "project_id": project_id,
+                        "parse_status": "not_started",
+                        "index_status": "unknown",
+                        "translation_status": "not_started",
+                        "page_count": 0,
+                        "total_chars": 0,
+                    },
+                    [],
+                )
+            pipeline = queue_upload_processing_pipeline(
+                {"paper_id": paper_id, "team_id": team_id},
+                user_id=user_id,
+                include_images=include_images,
+            )
+            paper = get_accessible_paper(paper_id, user_id)
+            if not paper:
+                raise RuntimeError("保存后无法读取论文记录。")
+        committed = not existing
+        return upload_result(paper=paper, pipeline=pipeline, reused=bool(existing), signature=signature)
+    finally:
+        if staged and not committed:
+            Path(staged["save_path"]).unlink(missing_ok=True)
 
 
+@transaction()
 def queue_paper_parse(
     paper_id: str,
     *,
     user_id: int,
     include_images: bool = False,
+    auto_index: bool = False,
 ) -> dict[str, Any]:
-    """Queue parsing for an existing paper without automatically indexing it."""
+    """Keep the previous publication intact until a new parse succeeds."""
     paper = get_accessible_paper(paper_id, user_id, minimum_role="editor")
     if not paper:
         raise PermissionError("没有找到当前论文或无权解析。")
@@ -278,7 +298,6 @@ def queue_paper_parse(
             "message": f"解析任务已在队列中：#{latest_parse_job['job_id']}。",
         }
 
-    update_paper_status(paper_id, parse_status="queued", index_status="unknown")
     parse_job_id = enqueue_job(
         "parse",
         user_id=user_id,
@@ -288,16 +307,17 @@ def queue_paper_parse(
         payload={
             "paper_id": paper_id,
             "save_path": paper.get("save_path"),
-            "auto_index": False,
+            "auto_index": bool(auto_index),
             "include_images": bool(include_images),
         },
     )
     image_note = "，包含图片识别" if include_images else ""
+    next_step = "解析成功后自动重建索引。" if auto_index else "解析完成后可手动构建索引。"
     return {
         "parse_job_id": int(parse_job_id),
         "index_job_id": None,
         "reused": False,
-        "message": f"已提交解析任务：#{parse_job_id}{image_note}。解析完成后可手动选择是否构建索引。",
+        "message": f"已提交解析任务：#{parse_job_id}{image_note}。{next_step}",
     }
 
 
@@ -326,3 +346,10 @@ def upload_result(
 def index_state_label(status: str) -> str:
     """Return the UI-facing index state label for a queued/running job."""
     return "构建中" if str(status).strip().lower() == "running" else "排队中"
+
+
+@transaction()
+def queue_project_check(user_id: int, team_id: int, project_id: int) -> int:
+    """Schedule a coverage check for an accessible project."""
+    _check_destination(user_id, team_id, project_id)
+    return enqueue_job("eval", user_id, team_id, project_id)

@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import re
 
-
-TOKEN_PATTERN = re.compile(
-    r"[A-Za-z][A-Za-z0-9_+\-.]{1,}|[0-9]+(?:\.[0-9]+)?|[\u4e00-\u9fff]+"
-)
+TOKEN_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_+\-.]{1,}|[0-9]+(?:\.[0-9]+)?|[\u4e00-\u9fff]+")
 
 ENGLISH_STOPWORDS = {
     "a",
@@ -105,16 +102,10 @@ def _tokenize_ascii(token: str) -> list[str]:
         return []
 
     candidates = [normalized]
-    candidates.extend(
-        part
-        for part in re.split(r"[_+\-./]+", normalized)
-        if part and part != normalized
-    )
+    candidates.extend(part for part in re.split(r"[_+\-./]+", normalized) if part and part != normalized)
 
     return [
-        candidate
-        for candidate in candidates
-        if len(candidate) > 1 and candidate not in ENGLISH_STOPWORDS
+        candidate for candidate in candidates if len(candidate) > 1 and candidate not in ENGLISH_STOPWORDS
     ]
 
 

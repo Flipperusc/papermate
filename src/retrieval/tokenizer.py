@@ -3,6 +3,16 @@
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import Counter
+
+# Bump when document tokenization changes. Older snapshots are retokenized at load time.
+TF_FIELD = "tf_v1"
+
+
+def term_counts(text: str) -> dict[str, int]:
+    """Count all occurrences, including boosted section and entity terms."""
+    return dict(Counter(tokenize_text(text, unique=False)))
 
 
 STOPWORDS = {
@@ -25,37 +35,63 @@ STOPWORDS = {
     "请",
 }
 
-TOKEN_PATTERN = re.compile(
-    r"[A-Za-z]+[A-Za-z0-9]*(?:[-_.][A-Za-z0-9]+)*\.?"
-    r"|[A-Za-z]*\d+(?:[-_.][A-Za-z0-9]+)*"
-    r"|\d+(?:\.\d+)*"
-    r"|[\u4e00-\u9fff]+"
+_LETTER = r"A-Za-zÀ-ÖØ-öø-ÿΑ-Ωα-ω"
+TOKEN_PATTERN = re.compile(rf"[{_LETTER}0-9]+(?:[-_.][{_LETTER}0-9]+)*\.?|[\u4e00-\u9fff]+")
+NUMBERED_ENTITY_PATTERN = re.compile(
+    r"(?P<label>(?<![A-Za-z0-9])(?i:table|tab|figure|fig|equation|eq)\.?|表|图|公式)"
+    r"[ \t]*(?:\([ \t]*(?P<paren>\d+(?:\.\d+)*)[ \t]*\)|(?P<number>\d+(?:\.\d+)*)"
+    r"|(?P<roman>[IVXLCDM]{1,12}))(?![A-Za-z0-9])"
 )
+_ROMAN = re.compile(r"M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
+_ROMAN_DIGITS = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+_PDF_DASHES = str.maketrans({ch: "-" for ch in "‐‑‒–−"} | {"\u00ad": None})
+_LINE_BREAK = re.compile(r"(?<=[A-Za-z])-[ \t]*\r?\n[ \t]*(?=[a-z])")
+_LABELS = {
+    "tab": "table",
+    "fig": "figure",
+    "eq": "equation",
+    "表": "table",
+    "图": "figure",
+    "公式": "equation",
+}
+_MODEL_NUMBER = re.compile(r"^[a-z][a-z0-9]*[-_]\d+[a-z0-9]*$")
 
-EN_NUMBERED_ENTITY_PATTERN = re.compile(
-    r"\b(table|tab|figure|fig|eq|equation)\.?\s*(\d+(?:\.\d+)*)\b",
-    flags=re.IGNORECASE,
-)
-ZH_NUMBERED_ENTITY_PATTERN = re.compile(r"(表|图|公式)\s*(\d+(?:\.\d+)*)")
+
+def normalize_search_text(text: str) -> str:
+    """Fold typographic forms only for matching. Keep source text untouched."""
+    if not text.isascii():
+        text = unicodedata.normalize("NFKC", text).translate(_PDF_DASHES)
+    if "-" in text and "\n" in text:
+        text = _LINE_BREAK.sub("", text)
+    return text
 
 
-def tokenize_text(text: str) -> list[str]:
+def numbered_entity(match: re.Match[str]) -> str:
+    """Canonical English label and number, retaining decimal subsection numbers."""
+    label = match["label"].lower().rstrip(".")
+    number = match["number"] or match["paren"]
+    if not number:
+        roman = match["roman"]
+        if not _ROMAN.fullmatch(roman):
+            return ""
+        value = previous = 0
+        for char in reversed(roman):
+            digit = _ROMAN_DIGITS[char]
+            value += digit if digit >= previous else -digit
+            previous = digit
+        number = str(value)
+    return f"{_LABELS.get(label, label)} {number}"
+
+
+def tokenize_text(text: str, *, unique: bool = True) -> list[str]:
     """Tokenize paper text for BM25 while preserving common scientific entities."""
-    normalized_text = str(text or "")
+    normalized_text = normalize_search_text(str(text or ""))
     tokens: list[str] = []
 
-    for match in EN_NUMBERED_ENTITY_PATTERN.finditer(normalized_text):
-        label = _canonical_numbered_label(match.group(1).lower().rstrip("."))
-        number = match.group(2)
-        tokens.append(f"{label} {number}")
-        tokens.append(f"{label}-{number}")
-
-    for match in ZH_NUMBERED_ENTITY_PATTERN.finditer(normalized_text):
-        label = match.group(1)
-        number = match.group(2)
-        tokens.append(f"{label} {number}")
-        tokens.append(f"{label}-{number}")
-        tokens.append(f"{_canonical_numbered_label(label)} {number}")
+    for match in NUMBERED_ENTITY_PATTERN.finditer(normalized_text):
+        canonical = numbered_entity(match)
+        if canonical:
+            tokens.extend((canonical, canonical.replace(" ", "-")))
 
     for match in TOKEN_PATTERN.finditer(normalized_text):
         token = normalize_token(match.group(0))
@@ -66,8 +102,10 @@ def tokenize_text(text: str) -> list[str]:
             tokens.extend(tokenize_cjk(token))
         else:
             tokens.append(token)
+            if ("-" in token or "_" in token) and _MODEL_NUMBER.fullmatch(token):
+                tokens.append(token.replace("-", "").replace("_", ""))
 
-    return unique_preserve_order(tokens)
+    return unique_preserve_order(tokens) if unique else tokens
 
 
 def normalize_token(token: str) -> str:
@@ -80,18 +118,6 @@ def normalize_token(token: str) -> str:
     return normalized
 
 
-def _canonical_numbered_label(label: str) -> str:
-    mapping = {
-        "tab": "table",
-        "fig": "figure",
-        "eq": "equation",
-        "表": "table",
-        "图": "figure",
-        "公式": "equation",
-    }
-    return mapping.get(label, label)
-
-
 def tokenize_cjk(token: str) -> list[str]:
     """Tokenize continuous CJK text into whole-span and n-gram tokens."""
     if token in STOPWORDS:
@@ -99,7 +125,7 @@ def tokenize_cjk(token: str) -> list[str]:
     if len(token) <= 1:
         return [token]
 
-    tokens = [token]
+    tokens = [token] if len(token) > 3 else []
     tokens.extend(token[index : index + 2] for index in range(0, len(token) - 1))
     if len(token) >= 3:
         tokens.extend(token[index : index + 3] for index in range(0, len(token) - 2))
@@ -108,7 +134,7 @@ def tokenize_cjk(token: str) -> list[str]:
 
 def is_cjk(token: str) -> bool:
     """Return whether a token is made only of CJK characters."""
-    return all("\u4e00" <= char <= "\u9fff" for char in token)
+    return bool(token) and "\u4e00" <= token[0] <= "\u9fff" and all("\u4e00" <= c <= "\u9fff" for c in token)
 
 
 def unique_preserve_order(tokens: list[str]) -> list[str]:

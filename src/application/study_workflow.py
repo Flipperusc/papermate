@@ -11,10 +11,10 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from src.db import save_qa_log
+from src.db import save_qa_log, transaction
 from src.job_service import enqueue_job
-from src.literature_card_service import save_literature_card
-from src.paper_service import get_accessible_paper, update_paper_status
+from src.literature_card_service import get_card_library, save_literature_card
+from src.paper_service import get_accessible_paper
 from src.rag_pipeline import answer_question as rag_answer_question
 
 
@@ -28,16 +28,28 @@ def answer_paper_question(
     clean_question = str(question or "").strip()
     if not clean_question:
         raise ValueError("请输入问题。")
+    if len(clean_question) > 3000:
+        raise ValueError("问题最多 3000 个字符。")
     if not get_accessible_paper(paper_id, user_id, minimum_role="editor"):
         raise PermissionError("没有找到当前论文或无权提问。")
 
     rag_result = rag_answer_question(paper_id, clean_question, user_id=user_id)
+    # Retrieval and generation may outlive membership. Check again before returning evidence.
+    _require_editable_paper(paper_id, user_id)
     answer = str(rag_result.get("answer") or "")
     qa_log_id = rag_result.get("qa_id")
+    details = rag_result.get("retrieval_details") or rag_result.get("retrieval_debug", {})
     qa_log_save_failed = False
     if qa_log_id is None:
         try:
-            qa_log_id = save_qa_log(paper_id, clean_question, answer, user_id=user_id)
+            qa_log_id = save_qa_log(
+                paper_id,
+                clean_question,
+                answer,
+                user_id=user_id,
+                citations=rag_result.get("citations"),
+                retrieval_details=details,
+            )
         except (OSError, sqlite3.Error):
             qa_log_save_failed = True
 
@@ -47,7 +59,7 @@ def answer_paper_question(
         "answer": answer,
         "citations": rag_result.get("citations") or [],
         "source_chunks": rag_result.get("source_chunks") or [],
-        "retrieval_details": rag_result.get("retrieval_details") or rag_result.get("retrieval_debug", {}),
+        "retrieval_details": details,
         "qa_log_id": qa_log_id,
     }
     result = dict(rag_result)
@@ -57,6 +69,7 @@ def answer_paper_question(
     return result
 
 
+@transaction()
 def queue_literature_card_generation(
     paper_id: str,
     *,
@@ -65,6 +78,8 @@ def queue_literature_card_generation(
 ) -> int:
     """Queue a worker job that generates and saves a literature card."""
     paper = _require_editable_paper(paper_id, user_id)
+    if not get_card_library(library_id, user_id, team_id=int(paper["team_id"])):
+        raise PermissionError("请选择当前团队中自己的卡片库。")
     job_id = enqueue_job(
         "card",
         user_id=user_id,
@@ -76,6 +91,7 @@ def queue_literature_card_generation(
     return int(job_id)
 
 
+@transaction()
 def save_literature_card_markdown(
     paper_id: str,
     markdown: str,
@@ -97,6 +113,7 @@ def save_literature_card_markdown(
     )
 
 
+@transaction()
 def queue_markdown_translation(
     paper_id: str,
     *,
@@ -107,6 +124,12 @@ def queue_markdown_translation(
 ) -> int:
     """Queue a worker job that translates paper Markdown to Chinese."""
     paper = _require_editable_paper(paper_id, user_id)
+    if paper.get("markdown_path"):
+        expected = Path(paper["markdown_path"]).resolve()
+        if Path(input_md_path).resolve() != expected or Path(
+            output_md_path
+        ).resolve() != expected.with_suffix(".zh.md"):
+            raise ValueError("译文只能生成在当前论文原文旁边。")
     job_id = enqueue_job(
         "translate",
         user_id=user_id,
@@ -120,7 +143,6 @@ def queue_markdown_translation(
             "force": bool(force),
         },
     )
-    update_paper_status(paper_id, translation_status="queued")
     return int(job_id)
 
 
@@ -129,4 +151,3 @@ def _require_editable_paper(paper_id: str, user_id: int) -> dict[str, Any]:
     if not paper:
         raise PermissionError("没有找到当前论文或无权执行该操作。")
     return paper
-

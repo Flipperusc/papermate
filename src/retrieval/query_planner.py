@@ -5,7 +5,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from src.retrieval.tokenizer import tokenize_text
+from src.retrieval.tokenizer import (
+    NUMBERED_ENTITY_PATTERN,
+    normalize_search_text,
+    numbered_entity,
+    tokenize_text,
+)
 
 
 @dataclass(frozen=True)
@@ -119,7 +124,10 @@ SECTION_RULES = [
     (("摘要", "abstract", "总结", "overview"), ["Abstract"]),
     (("背景", "相关工作", "related", "background"), ["Introduction", "Related Work"]),
     (("方法", "模型", "框架", "流程", "method", "approach", "architecture"), ["Method"]),
-    (("实验", "数据集", "指标", "结果", "性能", "experiment", "evaluation", "dataset", "metric"), ["Experiments", "Results"]),
+    (
+        ("实验", "数据集", "指标", "结果", "性能", "experiment", "evaluation", "dataset", "metric"),
+        ["Experiments", "Results"],
+    ),
     (("贡献", "创新", "contribution", "novel"), ["Abstract", "Introduction", "Conclusion"]),
     (("局限", "不足", "未来", "limitation", "future"), ["Results", "Conclusion"]),
     (("表格", "table", "图", "figure", "公式", "equation"), ["Experiments", "Results", "Method"]),
@@ -131,11 +139,6 @@ QUERY_TYPE_LABELS = {
     "default": "默认类",
 }
 
-NUMBERED_ENTITY_PATTERN = re.compile(
-    r"\b(?:table|tab\.?|figure|fig\.?|equation|eq\.?)\s*\d+(?:\.\d+)*\b"
-    r"|(?:表|图|公式)\s*\d+(?:\.\d+)*",
-    flags=re.IGNORECASE,
-)
 SCIENTIFIC_ENTITY_PATTERN = re.compile(
     r"\b[A-Za-z][A-Za-z0-9]*(?:[-_.][A-Za-z0-9]+)+\b"
     r"|\b[A-Z][A-Za-z]*\d+[A-Za-z0-9_.-]*\b"
@@ -146,7 +149,7 @@ SCIENTIFIC_ENTITY_PATTERN = re.compile(
 
 def plan_query(question: str) -> QueryPlan:
     """Build a retrieval plan from the user question."""
-    normalized_query = " ".join(str(question or "").split())
+    normalized_query = " ".join(normalize_search_text(str(question or "")).split())
     question_type = classify_query(normalized_query)
     entities = extract_entities(normalized_query)
     section_targets = detect_section_targets(normalized_query)
@@ -227,52 +230,21 @@ def detect_section_targets(query: str) -> list[str]:
 
 def extract_entities(query: str) -> list[str]:
     """Extract exact-match entities such as table numbers, datasets, and model names."""
-    text = str(query or "")
+    text = normalize_search_text(str(query or ""))
     entities: list[str] = []
-    for pattern in (NUMBERED_ENTITY_PATTERN, SCIENTIFIC_ENTITY_PATTERN):
-        for match in pattern.finditer(text):
-            entity = " ".join(match.group(0).split()).strip(" ,;:()[]{}")
-            if entity:
-                entities.append(entity)
-                normalized = normalize_numbered_entity(entity)
-                if normalized and normalized != entity.lower():
-                    entities.append(normalized)
+    for match in NUMBERED_ENTITY_PATTERN.finditer(text):
+        canonical = numbered_entity(match)
+        if canonical:
+            entities.extend((" ".join(match[0].split()), canonical))
+    entities.extend(match[0] for match in SCIENTIFIC_ENTITY_PATTERN.finditer(text))
     return unique_preserve_order(entities)
 
 
 def normalize_numbered_entity(entity: str) -> str:
-    """Normalize figure/table/equation references for BM25 matching."""
-    text = " ".join(str(entity or "").lower().replace(".", "").split())
-    compact_match = re.match(r"^(table|tab|figure|fig|equation|eq)(\d+(?:\.\d+)*)$", text)
-    if compact_match:
-        prefix = compact_match.group(1)
-        number = compact_match.group(2)
-        replacement = {
-            "tab": "table",
-            "fig": "figure",
-            "eq": "equation",
-        }.get(prefix, prefix)
-        return f"{replacement} {number}"
-    zh_match = re.match(r"^(表|图|公式)(\d+(?:\.\d+)*)$", text)
-    if zh_match:
-        replacement = {
-            "表": "table",
-            "图": "figure",
-            "公式": "equation",
-        }[zh_match.group(1)]
-        return f"{replacement} {zh_match.group(2)}"
-    replacements = {
-        "tab ": "table ",
-        "fig ": "figure ",
-        "eq ": "equation ",
-        "表 ": "table ",
-        "图 ": "figure ",
-        "公式 ": "equation ",
-    }
-    for prefix, replacement in replacements.items():
-        if text.startswith(prefix):
-            return f"{replacement}{text[len(prefix):].strip()}"
-    return text
+    """Normalize a standalone numbered reference without dropping decimal separators."""
+    text = " ".join(normalize_search_text(str(entity or "")).split())
+    match = NUMBERED_ENTITY_PATTERN.fullmatch(text)
+    return numbered_entity(match) if match else text.lower()
 
 
 def get_rrf_weights(query_type: str) -> list[float]:

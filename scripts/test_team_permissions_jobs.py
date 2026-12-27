@@ -2,25 +2,28 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.auth_service import create_user
+from test_support import use_test_runtime
+
+runtime = use_test_runtime()
 from src import db as db_module
+from src.auth_service import create_user
 from src.db import get_db_connection, init_db
 from src.job_service import (
     cancel_job,
     cancel_queued_job,
-    clear_team_queued_jobs,
     claim_next_job,
     claim_next_job_for_worker,
+    clear_team_queued_jobs,
     complete_job,
     enqueue_job,
     fail_job,
@@ -397,7 +400,9 @@ def test_job_lease_heartbeat_expiry_and_retry() -> None:
             )
             assert claimed_again is not None
             assert int(claimed_again["attempt_count"]) == 2
-            fail_job(job_id, "transient failure", auto_retry=True, retry_delay_seconds=45, error_code="TRANSIENT")
+            fail_job(
+                job_id, "transient failure", auto_retry=True, retry_delay_seconds=45, error_code="TRANSIENT"
+            )
             retry_job_record = get_job(job_id)
             assert retry_job_record["status"] == "queued"
             assert retry_job_record["next_run_at"]
@@ -422,8 +427,12 @@ def test_clear_team_queued_jobs_restores_manual_status() -> None:
             project_id = int(workspace["project_id"])
             parse_paper_id = f"paper-clear-parse-{suffix}"
             index_paper_id = f"paper-clear-index-{suffix}"
-            insert_test_paper(parse_paper_id, int(owner["user_id"]), team_id, project_id, parse_status="queued")
-            insert_test_paper(index_paper_id, int(owner["user_id"]), team_id, project_id, parse_status="succeeded")
+            insert_test_paper(
+                parse_paper_id, int(owner["user_id"]), team_id, project_id, parse_status="queued"
+            )
+            insert_test_paper(
+                index_paper_id, int(owner["user_id"]), team_id, project_id, parse_status="succeeded"
+            )
             parse_job_id = enqueue_job(
                 "parse",
                 user_id=int(owner["user_id"]),
@@ -562,5 +571,9 @@ def cleanup_users(user_ids: list[int]) -> None:
 
 
 if __name__ == "__main__":
-    init_db()
-    main()
+    try:
+        init_db()
+        main()
+    finally:
+        logging.shutdown()
+        runtime.cleanup()

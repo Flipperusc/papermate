@@ -10,7 +10,6 @@ from src.logger import get_logger
 from src.retrieval.query_planner import QueryPlan
 from src.retrieval.tokenizer import tokenize_text
 
-
 logger = get_logger(__name__)
 
 
@@ -35,10 +34,7 @@ class LocalReranker:
             section_boost = calculate_section_boost(query_plan, candidate)
             source_diversity = calculate_source_diversity(candidate)
             final_score = (
-                0.55 * rrf_score_norm
-                + 0.25 * exact_overlap
-                + 0.15 * section_boost
-                + 0.05 * source_diversity
+                0.55 * rrf_score_norm + 0.25 * exact_overlap + 0.15 * section_boost + 0.05 * source_diversity
             )
             item = dict(candidate)
             item.update(
@@ -110,10 +106,7 @@ class LLMReranker:
             section_boost = calculate_section_boost(query_plan, candidate)
             source_diversity = calculate_source_diversity(candidate)
             final_score = (
-                0.65 * llm_score_norm
-                + 0.20 * rrf_score_norm
-                + 0.10 * section_boost
-                + 0.05 * exact_overlap
+                0.65 * llm_score_norm + 0.20 * rrf_score_norm + 0.10 * section_boost + 0.05 * exact_overlap
             )
             item = dict(candidate)
             item.update(
@@ -183,10 +176,10 @@ def calculate_exact_overlap(query_plan: QueryPlan, candidate: dict[str, Any]) ->
         return 0.0
 
     candidate_text = " ".join(
-        str(candidate.get(key) or "")
-        for key in ("section_title", "text", "search_text")
-    ).lower()
+        str(candidate.get(key) or "") for key in ("section_title", "text", "search_text")
+    )
     candidate_tokens = set(tokenize_text(candidate_text))
+    candidate_text = candidate_text.lower()
 
     matched = 0
     for term in terms:
@@ -261,8 +254,7 @@ def _build_rerank_prompt(query_plan: QueryPlan, candidates: list[dict[str, Any]]
         f"问题：{query_plan.original_query}\n"
         f"问题类型：{query_plan.question_type}\n"
         f"精确实体：{', '.join(query_plan.entities)}\n\n"
-        "候选片段：\n"
-        + "\n\n---\n\n".join(candidate_blocks)
+        "候选片段：\n" + "\n\n---\n\n".join(candidate_blocks)
     )
 
 

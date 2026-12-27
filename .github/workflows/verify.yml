@@ -1,0 +1,72 @@
+name: PaperMate verification
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      PAPERMATE_LOAD_DOTENV: "0"
+      PYTHONUTF8: "1"
+      PYTHON_DOTENV_DISABLED: "1"
+      ANONYMIZED_TELEMETRY: "False"
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements.lock
+            requirements-dev.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pip check
+      - run: python -m ruff check app.py config.py ui src scripts
+      - run: python -m ruff format --check app.py config.py ui src scripts
+      - run: python scripts/verify_backend.py --suite all
+      - run: python scripts/test_local_launcher.py
+      - name: Install Chromium and fonts
+        if: runner.os == 'Linux'
+        run: |
+          python -m playwright install --with-deps chromium
+          sudo apt-get install -y fonts-noto-cjk
+      - name: Test browser, web, worker and isolated storage
+        if: runner.os == 'Linux'
+        run: |
+          python scripts/verify_ui.py --browser chromium --output .verify/ui
+          python scripts/verify_ui.py --browser chromium --preview --no-screenshots --output .verify/preview-ui
+          python scripts/verify_model_ui.py --browser chromium --no-screenshots --output .verify/model-ui
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare disposable runtime
+        run: |
+          mkdir -p data logs
+          printf 'PAPERMATE_OFFLINE=true\nAPP_ENV=production\nPAPERMATE_UID=%s\nPAPERMATE_GID=%s\n' "$(id -u)" "$(id -g)" > .env
+          docker compose config --quiet
+      - run: docker compose up --build --detach --wait --wait-timeout 150
+      - run: curl --fail --silent --show-error http://127.0.0.1:8501/_stcore/health
+      - run: docker compose exec -T papermate-worker python scripts/worker_health.py
+      - run: docker compose exec -T papermate python scripts/doctor_backend.py --strict
+      - name: Stop disposable services
+        if: always()
+        run: docker compose down --timeout 15

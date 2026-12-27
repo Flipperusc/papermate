@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -10,9 +11,14 @@ import requests
 
 from config import settings
 from src.errors import EmbeddingError, ErrorCode
-from src.external_call import RETRYABLE_STATUS_CODES, RetryPolicy, call_with_retries
+from src.external_call import (
+    RETRYABLE_STATUS_CODES,
+    RetryPolicy,
+    call_with_retries,
+    release_client,
+    safe_error_message,
+)
 from src.logger import get_logger
-
 
 OPENAI_COMPATIBLE_PROVIDERS = {"openai", "openai-compatible", "openai_compatible", "compatible"}
 ZHIPU_PROVIDERS = {"zhipu", "zhipuai", "zhipu_ai", "bigmodel", "bigmodel_cn"}
@@ -20,6 +26,22 @@ ZHIPU_DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
 ZHIPU_EMBEDDING_3_DIMENSIONS = {256, 512, 1024, 2048}
 
 logger = get_logger(__name__)
+
+
+def _append_batch(vectors: list[list[float]], response: list[tuple[int, Any]], size: int) -> None:
+    """Preserve the text-to-vector mapping across batches, even for out-of-order responses."""
+    ordered = sorted(response, key=lambda item: item[0])
+    if [i for i, _ in ordered] != list(range(size)):
+        raise ValueError("Embedding batch has missing or duplicated input indices")
+    for _index, values in ordered:
+        if not isinstance(values, (list, tuple)) or not values:
+            raise ValueError("Missing embedding")
+        if vectors and len(values) != len(vectors[0]):
+            raise ValueError("Inconsistent embedding dimensions")
+        vector = [float(value) for value in values]
+        if not all(math.isfinite(value) for value in vector) or not any(vector):
+            raise ValueError("Invalid embedding values")
+        vectors.append(vector)
 
 
 class EmbeddingClient:
@@ -43,7 +65,8 @@ class EmbeddingClient:
         self.base_url = self._normalize_base_url(raw_base_url)
         self.batch_size = max(1, batch_size)
         self.dimensions = dimensions if dimensions is not None else settings.embedding_dimensions
-        self.session = session or requests.Session()
+        self.session = session if session is not None else requests.Session()
+        self._owns_session = session is None
         self.retry_policy = retry_policy or RetryPolicy(
             max_attempts=settings.external_api_max_attempts,
             base_delay_seconds=settings.external_api_retry_base_seconds,
@@ -68,7 +91,7 @@ class EmbeddingClient:
         if self.base_url:
             client_kwargs["base_url"] = self.base_url
         try:
-            return OpenAI(**client_kwargs)
+            return OpenAI(**client_kwargs, timeout=45.0, max_retries=0)
         except Exception as exc:
             logger.exception("Failed to create OpenAI-compatible embedding client.")
             raise EmbeddingError(ErrorCode.EMBEDDING_CALL_FAILED, detail=str(exc)) from exc
@@ -79,7 +102,11 @@ class EmbeddingClient:
             return []
 
         if self.provider in ZHIPU_PROVIDERS:
-            return self._embed_zhipu(texts)
+            try:
+                return self._embed_zhipu(texts)
+            finally:
+                if self._owns_session:
+                    self.session.close()
         if self.provider in OPENAI_COMPATIBLE_PROVIDERS:
             return self._embed_openai_compatible(texts)
 
@@ -105,28 +132,14 @@ class EmbeddingClient:
                     logger=logger,
                     policy=self.retry_policy,
                 )
-                response_data = sorted(response.data, key=lambda item: item.index)
-                embeddings.extend([list(item.embedding) for item in response_data])
+                _append_batch(
+                    embeddings, [(item.index, item.embedding) for item in response.data], len(batch)
+                )
         except Exception as exc:
-            logger.exception(
-                "Embedding call failed. provider=%s model=%s base_url=%s batch_size=%s",
-                self.provider,
-                self.model,
-                redact_url(self.base_url),
-                self.batch_size,
-            )
-            raise EmbeddingError(ErrorCode.EMBEDDING_CALL_FAILED, detail=str(exc)) from exc
-
-        if len(embeddings) != len(texts):
-            logger.error(
-                "Embedding count mismatch: expected=%s actual=%s",
-                len(texts),
-                len(embeddings),
-            )
-            raise EmbeddingError(
-                ErrorCode.EMBEDDING_CALL_FAILED,
-                detail="返回的 embedding 数量与输入文本数量不一致。",
-            )
+            logger.warning("Embedding failed. model=%s error=%s", self.model, safe_error_message(exc))
+            raise EmbeddingError(ErrorCode.EMBEDDING_CALL_FAILED, detail=safe_error_message(exc)) from None
+        finally:
+            release_client(client, logger)
 
         return embeddings
 
@@ -154,48 +167,28 @@ class EmbeddingClient:
                     retry_exceptions=(requests.RequestException,),
                 )
                 if response.status_code >= 400:
-                    logger.error(
-                        "Zhipu embedding call failed. status=%s body=%s",
-                        response.status_code,
-                        response.text[:1000],
-                    )
+                    logger.warning("Zhipu embedding failed. HTTP %s", response.status_code)
                     raise EmbeddingError(
                         ErrorCode.EMBEDDING_CALL_FAILED,
                         detail=f"智谱 Embedding 接口返回 HTTP {response.status_code}。",
+                        recoverable=response.status_code in RETRYABLE_STATUS_CODES,
                     )
-
-                data = response.json()
-                response_data = sorted(
-                    data.get("data") or [],
-                    key=lambda item: int(item.get("index", 0)),
+                data = response.json().get("data") or []
+                _append_batch(
+                    embeddings, [(int(item["index"]), item["embedding"]) for item in data], len(batch)
                 )
-                for item in response_data:
-                    embedding = item.get("embedding")
-                    if not isinstance(embedding, list):
-                        raise ValueError("Zhipu response item has no embedding list")
-                    embeddings.append([float(value) for value in embedding])
         except EmbeddingError:
             raise
-        except (requests.RequestException, ValueError, TypeError) as exc:
-            logger.exception(
-                "Zhipu embedding call failed. model=%s base_url=%s batch_size=%s dimensions=%s",
-                self.model,
-                redact_url(self.base_url),
-                min(self.batch_size, 64),
-                self.dimensions,
-            )
-            raise EmbeddingError(ErrorCode.EMBEDDING_CALL_FAILED, detail=str(exc)) from exc
-
-        if len(embeddings) != len(texts):
-            logger.error(
-                "Zhipu embedding count mismatch: expected=%s actual=%s",
-                len(texts),
-                len(embeddings),
-            )
-            raise EmbeddingError(
-                ErrorCode.EMBEDDING_CALL_FAILED,
-                detail="智谱返回的 embedding 数量与输入文本数量不一致。",
-            )
+        except (
+            requests.RequestException,
+            KeyError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            OverflowError,
+        ) as exc:
+            logger.warning("Zhipu embedding failed. model=%s error=%s", self.model, safe_error_message(exc))
+            raise EmbeddingError(ErrorCode.EMBEDDING_CALL_FAILED, detail=safe_error_message(exc)) from None
 
         return embeddings
 
@@ -295,4 +288,4 @@ def redact_url(url: str) -> str:
     if not url:
         return ""
     parsed = urlsplit(url)
-    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", ""))

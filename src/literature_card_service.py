@@ -6,21 +6,12 @@ import re
 import sqlite3
 from typing import Any
 
-from src.card_pipeline import UNKNOWN_VALUE
-from src.db import get_db_connection, init_db
-
+from src.card_catalog import CardCatalog
+from src.card_formats import CARD_FIELD_LABELS, UNKNOWN_VALUE
+from src.db import db_session, init_db, transaction
+from src.team_service import require_team_role
 
 DEFAULT_LIBRARY_NAME = "默认卡片库"
-
-CARD_FIELD_LABELS: dict[str, str] = {
-    "title": "论文标题",
-    "authors": "作者",
-    "year": "年份",
-    "research_field": "研究领域",
-    "research_question": "研究问题",
-    "method_summary": "方法概述",
-    "datasets": "实验数据集",
-}
 
 
 def normalize_library_name(name: str) -> str:
@@ -35,8 +26,10 @@ def normalize_library_name(name: str) -> str:
 
 def ensure_default_card_library(user_id: int, team_id: int | None = None) -> dict[str, Any]:
     """Ensure a user always has at least one literature-card library."""
+    if team_id is not None:
+        require_team_role(user_id, team_id)
     init_db()
-    with get_db_connection() as connection:
+    with db_session() as connection:
         team_filter = "AND team_id = ?" if team_id is not None else "AND team_id IS NULL"
         parameters: list[Any] = [int(user_id)]
         if team_id is not None:
@@ -69,7 +62,7 @@ def ensure_default_card_library(user_id: int, team_id: int | None = None) -> dic
                 SELECT library_id, user_id, team_id, name, created_at, updated_at
                 FROM card_libraries
                 WHERE user_id = ?
-                    AND name = ?
+                    AND name = ? AND (team_id IS NULL OR team_id = ?)
                 ORDER BY
                     CASE
                         WHEN team_id = ? THEN 1
@@ -80,7 +73,7 @@ def ensure_default_card_library(user_id: int, team_id: int | None = None) -> dic
                     library_id DESC
                 LIMIT 1
                 """,
-                (int(user_id), DEFAULT_LIBRARY_NAME, team_id),
+                (int(user_id), DEFAULT_LIBRARY_NAME, team_id, team_id),
             ).fetchone()
             if legacy_row:
                 if team_id is not None and legacy_row["team_id"] is None:
@@ -92,7 +85,9 @@ def ensure_default_card_library(user_id: int, team_id: int | None = None) -> dic
                         """,
                         (int(team_id), int(legacy_row["library_id"])),
                     )
-                    return get_card_library(int(legacy_row["library_id"]), user_id, team_id=team_id) or dict(legacy_row)
+                    return get_card_library(int(legacy_row["library_id"]), user_id, team_id=team_id) or dict(
+                        legacy_row
+                    )
                 return dict(legacy_row)
             raise
         library_id = int(cursor.lastrowid)
@@ -115,7 +110,7 @@ def list_card_libraries(user_id: int, team_id: int | None = None) -> list[dict[s
     if team_id is not None:
         where_sql += " AND l.team_id = ?"
         parameters.append(int(team_id))
-    with get_db_connection() as connection:
+    with db_session() as connection:
         rows = connection.execute(
             f"""
             SELECT
@@ -146,13 +141,15 @@ def get_card_library(
     team_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Return one card library owned by a user."""
+    if team_id is not None:
+        require_team_role(user_id, team_id)
     init_db()
     where_sql = "WHERE library_id = ? AND user_id = ?"
     parameters: list[Any] = [int(library_id), int(user_id)]
     if team_id is not None:
         where_sql += " AND team_id = ?"
         parameters.append(int(team_id))
-    with get_db_connection() as connection:
+    with db_session() as connection:
         row = connection.execute(
             f"""
             SELECT library_id, user_id, team_id, visibility, name, created_at, updated_at
@@ -165,12 +162,15 @@ def get_card_library(
     return dict(row) if row else None
 
 
+@transaction()
 def create_card_library(user_id: int, name: str, team_id: int | None = None) -> dict[str, Any]:
     """Create a literature-card library for one user."""
     clean_name = normalize_library_name(name)
+    if team_id is not None:
+        require_team_role(user_id, team_id, "editor")
     init_db()
 
-    with get_db_connection() as connection:
+    with db_session() as connection:
         cursor = connection.execute(
             """
             INSERT INTO card_libraries (user_id, team_id, name)
@@ -188,6 +188,7 @@ def create_card_library(user_id: int, name: str, team_id: int | None = None) -> 
     }
 
 
+@transaction()
 def update_card_library(
     library_id: int,
     user_id: int,
@@ -196,12 +197,14 @@ def update_card_library(
 ) -> None:
     """Rename a literature-card library owned by one user."""
     clean_name = normalize_library_name(name)
+    if team_id is not None:
+        require_team_role(user_id, team_id, "editor")
     init_db()
     team_sql = "AND team_id = ?" if team_id is not None else ""
     parameters: list[Any] = [clean_name, int(library_id), int(user_id)]
     if team_id is not None:
         parameters.append(int(team_id))
-    with get_db_connection() as connection:
+    with db_session() as connection:
         connection.execute(
             f"""
             UPDATE card_libraries
@@ -213,11 +216,15 @@ def update_card_library(
         )
 
 
+@transaction()
 def claim_unassigned_literature_cards(user_id: int, team_id: int | None = None) -> int:
     """Assign legacy cards without an owner to the current user's default library."""
+    if team_id is None:
+        return 0
+    require_team_role(user_id, team_id, "owner")
     library_id = int(ensure_default_card_library(user_id, team_id=team_id)["library_id"])
     init_db()
-    with get_db_connection() as connection:
+    with db_session() as connection:
         cursor = connection.execute(
             """
             UPDATE literature_cards
@@ -226,9 +233,9 @@ def claim_unassigned_literature_cards(user_id: int, team_id: int | None = None) 
                 library_id = COALESCE(library_id, ?),
                 team_id = COALESCE(team_id, ?),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE user_id IS NULL
+            WHERE user_id IS NULL AND team_id = ?
             """,
-            (int(user_id), library_id, team_id),
+            (int(user_id), library_id, team_id, team_id),
         )
         return int(cursor.rowcount)
 
@@ -253,6 +260,7 @@ def build_card_markdown(fields: dict[str, str]) -> str:
     return "\n".join(lines).strip()
 
 
+@transaction()
 def save_literature_card(
     paper_id: str,
     markdown: str,
@@ -262,8 +270,22 @@ def save_literature_card(
     project_id: int | None = None,
 ) -> int:
     """Create one saved literature card for a paper."""
+    if user_id is None:
+        raise PermissionError("写入卡片需要指定账户。")
     init_db()
     if user_id is not None:
+        with db_session() as conn:
+            paper = conn.execute(
+                "SELECT team_id, project_id FROM papers WHERE paper_id = ?", (paper_id,)
+            ).fetchone()
+        if (
+            not paper
+            or team_id not in {None, paper["team_id"]}
+            or project_id not in {None, paper["project_id"]}
+        ):
+            raise PermissionError("无法将其他项目的论文写入当前卡片库。")
+        team_id, project_id = paper["team_id"], paper["project_id"]
+        require_team_role(user_id, team_id, "editor")
         if library_id is None:
             library_id = int(ensure_default_card_library(user_id, team_id=team_id)["library_id"])
         elif not get_card_library(library_id, user_id, team_id=team_id):
@@ -272,7 +294,7 @@ def save_literature_card(
     fields = extract_card_fields(markdown)
     normalized_markdown = build_card_markdown(fields)
 
-    with get_db_connection() as connection:
+    with db_session() as connection:
         if team_id is None or project_id is None:
             paper_row = connection.execute(
                 """
@@ -329,62 +351,14 @@ def list_literature_cards(
     library_id: int | None = None,
     team_id: int | None = None,
     project_id: int | None = None,
+    *,
+    viewer_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Return all saved literature cards with their source paper metadata."""
-    init_db()
-    where_clauses: list[str] = []
-    parameters: list[Any] = []
-    if user_id is not None:
-        where_clauses.append("c.user_id = ?")
-        parameters.append(int(user_id))
-    if library_id is not None:
-        where_clauses.append("c.library_id = ?")
-        parameters.append(int(library_id))
-    if team_id is not None:
-        where_clauses.append("c.team_id = ?")
-        parameters.append(int(team_id))
-    if project_id is not None:
-        where_clauses.append("c.project_id = ?")
-        parameters.append(int(project_id))
-    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-
-    with get_db_connection() as connection:
-        rows = connection.execute(
-            f"""
-            SELECT
-                c.card_id,
-                c.user_id,
-                c.library_id,
-                c.team_id,
-                c.project_id,
-                c.paper_id,
-                c.title,
-                c.authors,
-                c.year,
-                c.research_field,
-                c.research_question,
-                c.method_summary,
-                c.datasets,
-                c.markdown,
-                c.created_at,
-                c.updated_at,
-                l.name AS library_name,
-                p.file_name,
-                p.save_path,
-                p.page_count,
-                p.file_size_bytes,
-                pr.name AS project_name
-            FROM literature_cards c
-            LEFT JOIN card_libraries l ON l.library_id = c.library_id
-            LEFT JOIN papers p ON p.paper_id = c.paper_id
-            LEFT JOIN projects pr ON pr.project_id = c.project_id
-            {where_sql}
-            ORDER BY c.updated_at DESC, c.card_id DESC
-            """,
-            parameters,
-        ).fetchall()
-
-    return [dict(row) for row in rows]
+    """Preserve the service API while sharing scope checks with paged reads."""
+    viewer = viewer_id if viewer_id is not None else user_id
+    if viewer is None or team_id is None:
+        raise PermissionError("读取卡片需要指定账户和团队。")
+    return CardCatalog(viewer, team_id, project_id, owner_id=user_id, library_id=library_id).details()
 
 
 def get_literature_card(
@@ -392,53 +366,11 @@ def get_literature_card(
     user_id: int | None = None,
     team_id: int | None = None,
 ) -> dict[str, Any] | None:
-    """Return one saved literature card by id."""
-    init_db()
-    where_sql = "WHERE c.card_id = ?"
-    parameters: list[Any] = [int(card_id)]
-    if user_id is not None:
-        where_sql += " AND c.user_id = ?"
-        parameters.append(int(user_id))
-    if team_id is not None:
-        where_sql += " AND c.team_id = ?"
-        parameters.append(int(team_id))
-
-    with get_db_connection() as connection:
-        row = connection.execute(
-            f"""
-            SELECT
-                c.card_id,
-                c.user_id,
-                c.library_id,
-                c.team_id,
-                c.project_id,
-                c.paper_id,
-                c.title,
-                c.authors,
-                c.year,
-                c.research_field,
-                c.research_question,
-                c.method_summary,
-                c.datasets,
-                c.markdown,
-                c.created_at,
-                c.updated_at,
-                l.name AS library_name,
-                p.file_name,
-                p.save_path,
-                p.page_count,
-                p.file_size_bytes,
-                pr.name AS project_name
-            FROM literature_cards c
-            LEFT JOIN card_libraries l ON l.library_id = c.library_id
-            LEFT JOIN papers p ON p.paper_id = c.paper_id
-            LEFT JOIN projects pr ON pr.project_id = c.project_id
-            {where_sql}
-            """,
-            parameters,
-        ).fetchone()
-
-    return dict(row) if row else None
+    """This editing API only exposes the caller's own card."""
+    if user_id is None or team_id is None:
+        raise PermissionError("读取卡片需要指定账户和团队。")
+    rows = CardCatalog(user_id, team_id, owner_id=user_id).details(card_id)
+    return rows[0] if rows else None
 
 
 def get_literature_card_by_paper(
@@ -448,6 +380,9 @@ def get_literature_card_by_paper(
     team_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Return the latest saved literature card for a paper if it exists."""
+    if user_id is None or team_id is None:
+        raise PermissionError("读取卡片需要指定账户和团队。")
+    require_team_role(user_id, team_id)
     init_db()
     where_clauses = ["paper_id = ?"]
     parameters: list[Any] = [paper_id]
@@ -461,12 +396,12 @@ def get_literature_card_by_paper(
         where_clauses.append("team_id = ?")
         parameters.append(int(team_id))
 
-    with get_db_connection() as connection:
+    with db_session() as connection:
         row = connection.execute(
             f"""
             SELECT *
             FROM literature_cards
-            WHERE {' AND '.join(where_clauses)}
+            WHERE {" AND ".join(where_clauses)}
             ORDER BY updated_at DESC, card_id DESC
             LIMIT 1
             """,
@@ -476,6 +411,7 @@ def get_literature_card_by_paper(
     return dict(row) if row else None
 
 
+@transaction()
 def update_literature_card(
     card_id: int,
     fields: dict[str, str],
@@ -483,14 +419,14 @@ def update_literature_card(
     team_id: int | None = None,
 ) -> None:
     """Update structured fields and regenerate markdown."""
+    _require_card_write(user_id, team_id)
     init_db()
     normalized_fields = {
-        key: str(fields.get(key) or "").strip() or UNKNOWN_VALUE
-        for key in CARD_FIELD_LABELS
+        key: str(fields.get(key) or "").strip() or UNKNOWN_VALUE for key in CARD_FIELD_LABELS
     }
     markdown = build_card_markdown(normalized_fields)
 
-    with get_db_connection() as connection:
+    with db_session() as connection:
         connection.execute(
             """
             UPDATE literature_cards
@@ -526,15 +462,17 @@ def update_literature_card(
         )
 
 
+@transaction()
 def delete_literature_card(
     card_id: int,
     user_id: int | None = None,
     team_id: int | None = None,
 ) -> None:
     """Delete one saved literature card."""
+    _require_card_write(user_id, team_id)
     init_db()
 
-    with get_db_connection() as connection:
+    with db_session() as connection:
         connection.execute(
             """
             DELETE FROM literature_cards
@@ -546,12 +484,14 @@ def delete_literature_card(
         )
 
 
+@transaction()
 def delete_literature_cards(
     card_ids: list[int],
     user_id: int | None = None,
     team_id: int | None = None,
 ) -> int:
     """Delete multiple saved literature cards and return the affected count."""
+    _require_card_write(user_id, team_id)
     init_db()
     clean_ids = [int(card_id) for card_id in card_ids]
     if not clean_ids:
@@ -566,9 +506,27 @@ def delete_literature_cards(
     if team_id is not None:
         parameters.append(int(team_id))
 
-    with get_db_connection() as connection:
+    with db_session() as connection:
         cursor = connection.execute(
             f"DELETE FROM literature_cards WHERE card_id IN ({placeholders}){user_filter}{team_filter}",
             parameters,
         )
         return int(cursor.rowcount)
+
+
+def _require_card_write(user_id: int | None, team_id: int | None) -> None:
+    if user_id is None or team_id is None:
+        raise PermissionError("修改卡片需要指定账户和团队。")
+    require_team_role(user_id, team_id, "editor")
+
+
+def set_library_visibility(user_id: int, team_id: int, library_id: int, visible: bool) -> None:
+    with transaction() as conn:
+        _require_card_write(user_id, team_id)
+        cursor = conn.execute(
+            """UPDATE card_libraries SET visibility = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE library_id = ? AND user_id = ? AND team_id = ?""",
+            ("team" if visible else "private", library_id, user_id, team_id),
+        )
+        if not cursor.rowcount:
+            raise PermissionError("只能修改自己的卡片库。")

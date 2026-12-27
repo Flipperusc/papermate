@@ -3,17 +3,38 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
+
+from filelock import FileLock
 
 from config import settings
 from src.chunk_metadata import metadata_json
-from src.embedding_client import EmbeddingClient, ZHIPU_PROVIDERS
+from src.embedding_client import ZHIPU_PROVIDERS, EmbeddingClient
 from src.errors import ErrorCode, VectorStoreError
 from src.retrieval.constants import RETRIEVAL_INDEX_VERSION
 from src.retrieval.index_text import build_enriched_chunk_text
 
-
 COLLECTION_NAME = "papermate_chunks"
+
+
+@contextmanager
+def local_chroma() -> Iterator[Any]:
+    """Only one process owns the embedded Chroma database at a time.
+
+    Do not acquire this lock until external embeddings are ready. Closing the
+    client before release makes each new reader observe the worker's writes.
+    """
+    import chromadb
+    from chromadb.config import Settings as ChromaSettings
+
+    settings.chroma_dir.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(settings.chroma_dir / ".papermate.lock"), timeout=20):
+        with chromadb.PersistentClient(
+            path=str(settings.chroma_dir), settings=ChromaSettings(anonymized_telemetry=False)
+        ) as client:
+            yield client
 
 
 class VectorStore:
@@ -27,25 +48,21 @@ class VectorStore:
         self.embedding_client = embedding_client or EmbeddingClient()
         self.collection_name = collection_name or collection_name_for_embedding(self.embedding_client)
 
-        try:
-            import chromadb
-        except ImportError as exc:
-            raise VectorStoreError(
-                ErrorCode.VECTOR_STORE_WRITE_FAILED,
-                detail="缺少 chromadb 依赖，请先安装 requirements.txt。",
-            ) from exc
+        self.collection = None
 
-        try:
-            settings.chroma_dir.mkdir(parents=True, exist_ok=True)
-            self.client = chromadb.PersistentClient(path=str(settings.chroma_dir))
-            self.collection = self.client.get_or_create_collection(
-                name=self.collection_name,
-                metadata={"hnsw:space": "cosine"},
+    @contextmanager
+    def _collection(self) -> Iterator[Any]:
+        if self.collection is not None:
+            yield self.collection
+            return
+        with local_chroma() as client:
+            yield client.get_or_create_collection(
+                name=self.collection_name, metadata={"hnsw:space": "cosine"}
             )
-        except Exception as exc:
-            raise VectorStoreError(ErrorCode.VECTOR_STORE_WRITE_FAILED, detail=str(exc)) from exc
 
-    def add_chunks(self, chunks: list[dict[str, Any]]) -> int:
+    def add_chunks(
+        self, chunks: list[dict[str, Any]], *, before_write: Callable[[], None] | None = None
+    ) -> int:
         """Embed and upsert chunks into Chroma."""
         if not chunks:
             return 0
@@ -72,14 +89,27 @@ class VectorStore:
         ]
 
         embeddings = self.embedding_client.embed(documents)
-
         try:
-            self.collection.upsert(
-                ids=ids,
-                documents=documents,
-                embeddings=embeddings,
-                metadatas=metadatas,
-            )
+            with self._collection() as collection:
+                # Bound batches below Chroma's insert limit, even for very long papers.
+                for start in range(0, len(ids), 512):
+                    if before_write is not None:
+                        before_write()
+                    end = start + 512
+                    collection.upsert(
+                        ids=ids[start:end],
+                        documents=documents[start:end],
+                        embeddings=embeddings[start:end],
+                        metadatas=metadatas[start:end],
+                    )
+                keep = set(ids)
+                for paper_id in {str(c["paper_id"]) for c in chunks}:
+                    old = collection.get(where={"paper_id": paper_id}, include=[])
+                    stale = list(set(old.get("ids") or []) - keep)
+                    for start in range(0, len(stale), 512):
+                        if before_write is not None:
+                            before_write()
+                        collection.delete(ids=stale[start : start + 512])
         except Exception as exc:
             raise VectorStoreError(ErrorCode.VECTOR_STORE_WRITE_FAILED, detail=str(exc)) from exc
 
@@ -109,12 +139,13 @@ class VectorStore:
         ]
 
         try:
-            self.collection.upsert(
-                ids=ids,
-                documents=chunks,
-                embeddings=embeddings,
-                metadatas=metadatas,
-            )
+            with self._collection() as collection:
+                collection.upsert(
+                    ids=ids,
+                    documents=chunks,
+                    embeddings=embeddings,
+                    metadatas=metadatas,
+                )
         except Exception as exc:
             raise VectorStoreError(ErrorCode.VECTOR_STORE_WRITE_FAILED, detail=str(exc)) from exc
 
@@ -123,12 +154,13 @@ class VectorStore:
         query_embedding = self.embedding_client.embed([query])[0]
 
         try:
-            result = self.collection.query(
-                query_embeddings=[query_embedding],
-                n_results=max(1, top_k),
-                where={"paper_id": paper_id},
-                include=["documents", "metadatas", "distances"],
-            )
+            with self._collection() as collection:
+                result = collection.query(
+                    query_embeddings=[query_embedding],
+                    n_results=max(1, top_k),
+                    where={"paper_id": paper_id},
+                    include=["documents", "metadatas", "distances"],
+                )
         except Exception as exc:
             raise VectorStoreError(ErrorCode.VECTOR_STORE_SEARCH_FAILED, detail=str(exc)) from exc
 

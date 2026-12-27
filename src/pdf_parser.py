@@ -10,6 +10,8 @@ from typing import Any
 
 from config import settings
 from src.errors import ErrorCode, PdfParseError
+from src.files import contained_path, write_text_atomic
+from src.local_figures import LocalFigures
 from src.mineru_client import MinerUClient
 
 
@@ -25,7 +27,7 @@ def clean_page_text(text: str) -> str:
 def get_pdf_page_count(file_path: str | Path) -> int:
     """Return the PDF page count when PyMuPDF is available."""
     try:
-        import fitz
+        import pymupdf as fitz
 
         with fitz.open(file_path) as document:
             return int(document.page_count)
@@ -33,17 +35,23 @@ def get_pdf_page_count(file_path: str | Path) -> int:
         return 0
 
 
-def parse_pdf(file_path: str | Path, paper_id: str, include_images: bool = False) -> dict[str, Any]:
+def parse_pdf(
+    file_path: str | Path, paper_id: str, include_images: bool = False, *, output_dir: Path | None = None
+) -> dict[str, Any]:
     """Parse a PDF with the configured provider.
 
-    Default provider is MinerU, which converts the PDF to Markdown first.
-    Set PAPERMATE_PDF_PARSE_PROVIDER=pymupdf to use local PyMuPDF extraction.
+    Use the selected provider. Automatic mode uses PyMuPDF without a MinerU token.
+    Set PDF_PARSE_PROVIDER=pymupdf to use local PyMuPDF extraction.
     """
     provider = settings.pdf_parse_provider.lower()
     if provider == "mineru":
-        return parse_pdf_with_mineru(file_path, paper_id, include_images=include_images)
+        return parse_pdf_with_mineru(
+            file_path, paper_id, include_images=include_images, output_dir=output_dir
+        )
     if provider == "pymupdf":
-        return parse_pdf_with_pymupdf(file_path, paper_id)
+        return parse_pdf_with_pymupdf(
+            file_path, paper_id, output_dir=output_dir, include_images=include_images
+        )
 
     raise PdfParseError(
         ErrorCode.PDF_PARSE_FAILED,
@@ -51,10 +59,12 @@ def parse_pdf(file_path: str | Path, paper_id: str, include_images: bool = False
     )
 
 
-def parse_pdf_with_mineru(file_path: str | Path, paper_id: str, include_images: bool = False) -> dict[str, Any]:
+def parse_pdf_with_mineru(
+    file_path: str | Path, paper_id: str, include_images: bool = False, *, output_dir: Path | None = None
+) -> dict[str, Any]:
     """Convert PDF to Markdown with MinerU and build page text for downstream chunks."""
     path = Path(file_path)
-    mineru_result = MinerUClient().pdf_to_markdown(
+    mineru_result = MinerUClient(output_dir=output_dir).pdf_to_markdown(
         path,
         paper_id,
         file_name=path.name,
@@ -92,12 +102,35 @@ def parse_pdf_with_mineru(file_path: str | Path, paper_id: str, include_images: 
     }
 
 
-def parse_pdf_with_pymupdf(file_path: str | Path, paper_id: str) -> dict[str, Any]:
+def _local_markdown_page(page: dict[str, Any]) -> str:
+    """Retain paragraph boundaries and give recognizable section titles their own line."""
+    from src.chunker import detect_section_title
+
+    parts = [f"<!-- page {page['page_num']} -->"]
+    for paragraph in page["text"].split("\n\n"):
+        lines = []
+        for line in paragraph.splitlines():
+            if detect_section_title(line):
+                if lines:
+                    parts.append("\n".join(lines))
+                    lines.clear()
+                parts.append("## " + line)
+            else:
+                lines.append(line)
+        if lines:
+            parts.append("\n".join(lines))
+    parts.extend(page.get("figure_refs", ()))
+    return "\n\n".join(parts)
+
+
+def parse_pdf_with_pymupdf(
+    file_path: str | Path, paper_id: str, *, output_dir: Path | None = None, include_images: bool = False
+) -> dict[str, Any]:
     """Extract cleaned text from a PDF file with PyMuPDF."""
     path = Path(file_path)
 
     try:
-        import fitz
+        import pymupdf as fitz
     except ImportError as exc:
         raise PdfParseError(
             ErrorCode.PDF_PARSE_FAILED,
@@ -105,29 +138,47 @@ def parse_pdf_with_pymupdf(file_path: str | Path, paper_id: str) -> dict[str, An
         ) from exc
 
     pages: list[dict[str, Any]] = []
+    markdown_path = contained_path(
+        (output_dir or settings.markdown_dir / paper_id) / "local.md", settings.markdown_dir
+    )
+    figures = LocalFigures(markdown_path.parent) if include_images else None
 
     try:
         with fitz.open(path) as document:
+            if document.needs_pass:
+                raise PdfParseError(ErrorCode.ENCRYPTED_PDF, recoverable=False)
             page_count = document.page_count
 
             for page_index, page in enumerate(document, start=1):
-                text = clean_page_text(page.get_text("text"))
+                # Text blocks keep paragraph breaks without interleaving columns by y-position.
+                blocks = page.get_text("blocks")
+                paragraphs = (clean_page_text(block[4]) for block in blocks if block[6] == 0)
+                text = "\n\n".join(item for item in paragraphs if item)
                 if text:
-                    pages.append({"page_num": page_index, "text": text})
+                    record = {"page_num": page_index, "text": text}
+                    if figures:
+                        record["figure_refs"] = figures.collect(page)
+                    pages.append(record)
+    except PdfParseError:
+        raise
     except Exception as exc:
-        raise PdfParseError(ErrorCode.PDF_PARSE_FAILED, detail=str(exc)) from exc
+        raise PdfParseError(ErrorCode.PDF_PARSE_FAILED, detail=str(exc), recoverable=False) from exc
 
     total_text = "".join(page["text"] for page in pages)
     if not total_text.strip():
         raise PdfParseError(ErrorCode.PDF_NO_TEXT)
 
+    markdown = "\n\n".join(_local_markdown_page(page) for page in pages)
+    write_text_atomic(markdown_path, markdown)
     return {
         "paper_id": paper_id,
         "page_count": page_count,
         "pages": pages,
+        "markdown": markdown,
+        "markdown_path": str(markdown_path),
         "elements": elements_from_pages(pages),
         "parser": "pymupdf",
-        "images": [],
+        "images": figures.images if figures else [],
     }
 
 
@@ -242,7 +293,8 @@ def build_table_element(
         "order": order,
         "page_num": page_num,
         "caption": image.get("caption") or first_text_value(item, ("table_caption", "caption")),
-        "table_body": image.get("table_body") or first_text_value(item, ("table_body", "table_html", "html", "content")),
+        "table_body": image.get("table_body")
+        or first_text_value(item, ("table_body", "table_html", "html", "content")),
         "path": image.get("path") or first_text_value(item, ("img_path", "image_path", "path")),
         "bbox": image.get("bbox") or item.get("bbox"),
         "visual_id": image.get("visual_id") or "",

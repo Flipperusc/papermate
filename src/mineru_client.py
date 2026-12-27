@@ -10,17 +10,18 @@ import re
 import shutil
 import subprocess
 import time
-from urllib.parse import unquote
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import requests
 
 from config import settings
 from src.errors import ErrorCode, MinerUError
+from src.files import contained_path, write_text_atomic
 from src.logger import get_logger
-
 
 logger = get_logger(__name__)
 
@@ -39,13 +40,50 @@ VISUAL_CAPTION_HORIZONTAL_OVERLAP_THRESHOLD = 0.30
 VISUAL_CROP_MARGIN = 8.0
 
 
+def _visual_components(
+    items: list[dict[str, Any]],
+    related: Callable[[list[float], list[float]], bool],
+) -> list[list[dict[str, Any]]]:
+    """Group connected boxes on a single page, preserving the order of their first members."""
+    parents = list(range(len(items)))
+
+    def root(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    for i, left in enumerate(items):
+        for j in range(i + 1, len(items)):
+            if related(left["bbox"], items[j]["bbox"]):
+                parents[root(j)] = root(i)
+
+    groups: dict[int, list[dict[str, Any]]] = {}
+    for index, item in enumerate(items):
+        groups.setdefault(root(index), []).append(item)
+    return list(groups.values())
+
+
+def _is_artifact_url(url: Any) -> bool:
+    """Accept only network URLs, with signed parameters kept out of logs."""
+    if not isinstance(url, str) or any(ch in url for ch in "\r\n\x00"):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme in {"https", "http"} and bool(parsed.hostname) and parsed.username is None
+    except ValueError:
+        return False
+
+
 class MinerUClient:
     """Client for MinerU's local batch file upload extract API."""
 
-    def __init__(self, session: requests.Session | None = None) -> None:
+    def __init__(self, session: requests.Session | None = None, *, output_dir: Path | None = None) -> None:
+        self.output_dir = output_dir
         self.api_token = settings.mineru_api_token
         self.base_url = settings.mineru_base_url.rstrip("/")
-        self.session = session or requests.Session()
+        self._owns_session = session is None
+        self.session = session if session is not None else requests.Session()
 
     def pdf_to_markdown(
         self,
@@ -55,10 +93,18 @@ class MinerUClient:
         include_images: bool = False,
     ) -> dict[str, Any]:
         """Upload a local PDF to MinerU and save the returned Markdown."""
+        try:
+            return self._convert(Path(file_path), paper_id, file_name, include_images)
+        finally:
+            if self._owns_session:
+                self.session.close()
+
+    def _convert(
+        self, path: Path, paper_id: str, file_name: str | None, include_images: bool
+    ) -> dict[str, Any]:
         if not self.api_token:
             raise MinerUError(ErrorCode.MINERU_API_TOKEN_MISSING)
 
-        path = Path(file_path)
         upload_name = file_name or path.name
 
         batch_id, upload_url = self.request_upload_url(upload_name, paper_id)
@@ -102,20 +148,26 @@ class MinerUClient:
             )
             response.raise_for_status()
             data = response.json()
-            if data.get("code") != 0:
-                logger.error("MinerU upload URL request failed: %s", data)
+            if not isinstance(data, dict) or data.get("code") != 0:
+                logger.error("MinerU rejected the upload URL request")
                 raise MinerUError(ErrorCode.MINERU_UPLOAD_URL_FAILED)
 
             result = data["data"]
-            batch_id = str(result["batch_id"])
+            batch_id = result["batch_id"]
             upload_urls = result["file_urls"]
-            if not upload_urls:
-                raise KeyError("file_urls is empty")
-            return batch_id, str(upload_urls[0])
+            if (
+                not isinstance(batch_id, str)
+                or not batch_id.strip()
+                or not isinstance(upload_urls, list)
+                or not upload_urls
+                or not _is_artifact_url(upload_urls[0])
+            ):
+                raise ValueError("Invalid MinerU upload response")
+            return batch_id, upload_urls[0]
         except MinerUError:
             raise
         except (KeyError, TypeError, ValueError, requests.RequestException) as exc:
-            logger.exception("MinerU upload URL request failed")
+            logger.error("MinerU upload URL request failed, error=%s", type(exc).__name__)
             raise MinerUError(ErrorCode.MINERU_UPLOAD_URL_FAILED) from exc
 
     def upload_file(self, upload_url: str, file_path: Path) -> None:
@@ -124,16 +176,12 @@ class MinerUClient:
             with file_path.open("rb") as file_obj:
                 response = self.session.put(upload_url, data=file_obj, timeout=180)
             if response.status_code not in {200, 201, 204}:
-                logger.error(
-                    "MinerU file upload failed, status=%s body=%s",
-                    response.status_code,
-                    response.text[:1000],
-                )
+                logger.error("MinerU file upload failed, status=%s", response.status_code)
                 raise MinerUError(ErrorCode.MINERU_UPLOAD_FAILED)
         except MinerUError:
             raise
         except (OSError, requests.RequestException) as exc:
-            logger.exception("MinerU file upload failed")
+            logger.error("MinerU file upload failed, error=%s", type(exc).__name__)
             raise MinerUError(ErrorCode.MINERU_UPLOAD_FAILED) from exc
 
     def wait_for_result(self, batch_id: str, file_name: str, paper_id: str) -> dict[str, Any]:
@@ -151,12 +199,12 @@ class MinerUClient:
                 if state in DONE_STATES:
                     return file_result
                 if state in FAILED_STATES:
-                    logger.error("MinerU parse failed: %s", file_result)
+                    logger.error("MinerU parse failed, state=%s", state)
                     raise MinerUError(ErrorCode.MINERU_PARSE_FAILED)
 
             time.sleep(max(1.0, settings.mineru_poll_interval))
 
-        logger.error("MinerU parse timeout, batch_id=%s last_state=%s", batch_id, last_state)
+        logger.error("MinerU parse timeout, received_state=%s", bool(last_state))
         raise MinerUError(ErrorCode.MINERU_PARSE_TIMEOUT)
 
     def get_batch_result(self, batch_id: str) -> dict[str, Any]:
@@ -169,14 +217,16 @@ class MinerUClient:
             )
             response.raise_for_status()
             data = response.json()
-            if data.get("code") != 0:
-                logger.error("MinerU batch result request failed: %s", data)
+            if not isinstance(data, dict) or data.get("code") != 0:
+                logger.error("MinerU rejected the result request")
                 raise MinerUError(ErrorCode.MINERU_PARSE_FAILED)
+            if not isinstance(data.get("data"), dict):
+                raise ValueError("Invalid MinerU batch result")
             return data
         except MinerUError:
             raise
         except (ValueError, requests.RequestException) as exc:
-            logger.exception("MinerU batch result request failed")
+            logger.error("MinerU batch result request failed, error=%s", type(exc).__name__)
             raise MinerUError(ErrorCode.MINERU_PARSE_FAILED) from exc
 
     def pick_file_result(
@@ -197,15 +247,23 @@ class MinerUClient:
         if isinstance(results, dict):
             results = [results]
 
-        for result in results:
-            if not isinstance(result, dict):
-                continue
+        if not isinstance(results, list):
+            raise MinerUError(ErrorCode.MINERU_PARSE_FAILED)
+        entries = [result for result in results if isinstance(result, dict)]
+        for result in entries:
             if result.get("data_id") == paper_id:
                 return result
-            if result.get("file_name") == file_name or result.get("name") == file_name:
+        # A missing ID is common in older responses. An explicit different ID
+        # must never publish another document under this paper.
+        for result in entries:
+            if not result.get("data_id") and (result.get("file_name") or result.get("name")) == file_name:
                 return result
-
-        return results[0] if len(results) == 1 and isinstance(results[0], dict) else None
+        if len(entries) == 1:
+            only = entries[0]
+            if not any(only.get(key) for key in ("data_id", "file_name", "name")):
+                return only
+            raise MinerUError(ErrorCode.MINERU_PARSE_FAILED, recoverable=False)
+        return None
 
     def download_outputs(
         self,
@@ -215,7 +273,9 @@ class MinerUClient:
         include_images: bool = False,
     ) -> dict[str, Any]:
         """Download Markdown and optional content_list from MinerU result URLs."""
-        output_dir = settings.mineru_output_dir / paper_id
+        output_dir = contained_path(
+            self.output_dir or settings.mineru_output_dir / paper_id, settings.mineru_output_dir
+        )
         output_dir.mkdir(parents=True, exist_ok=True)
 
         markdown = ""
@@ -244,7 +304,7 @@ class MinerUClient:
             except MinerUError:
                 if not md_url:
                     raise
-                logger.warning("MinerU zip download failed, falling back to md_url: %s", md_url)
+                logger.warning("MinerU ZIP unavailable. Trying the Markdown artifact.")
                 images = []
         else:
             images = []
@@ -256,7 +316,7 @@ class MinerUClient:
             content_list = self.download_content_list(str(content_list_url))
 
         if not markdown and not md_url:
-            logger.error("MinerU result has no downloadable Markdown URL: %s", file_result)
+            logger.error("MinerU result has no downloadable Markdown URL")
             raise MinerUError(ErrorCode.MINERU_NO_MARKDOWN)
 
         if not markdown.strip():
@@ -281,15 +341,12 @@ class MinerUClient:
             markdown = self.replace_markdown_images_with_links(markdown, images)
 
         markdown_path = output_dir / "full.md"
-        markdown_path.write_text(markdown, encoding="utf-8")
+        write_text_atomic(markdown_path, markdown)
 
         content_list_path = None
         if content_list is not None:
             content_list_path = output_dir / "content_list.json"
-            content_list_path.write_text(
-                json.dumps(content_list, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            write_text_atomic(content_list_path, json.dumps(content_list, ensure_ascii=False, indent=2))
 
         return {
             "markdown": markdown,
@@ -318,15 +375,18 @@ class MinerUClient:
             zip_bytes = self.download_bytes(url, timeout=180)
             zip_buffer = io.BytesIO(zip_bytes)
             if not zipfile.is_zipfile(zip_buffer):
-                logger.error(
-                    "MinerU result is not a valid zip, url=%s first_bytes=%r",
-                    url,
-                    zip_bytes[:200],
-                )
+                logger.error("MinerU result is not a valid ZIP file.")
                 raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED)
 
             zip_buffer.seek(0)
             with zipfile.ZipFile(zip_buffer) as archive:
+                entries = archive.infolist()
+                if (
+                    len(entries) > 10000
+                    or any(entry.file_size > 64 * 1024**2 for entry in entries)
+                    or sum(entry.file_size for entry in entries) > 512 * 1024**2
+                ):
+                    raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED, recoverable=False)
                 names = archive.namelist()
                 md_name = self.pick_archive_member(names, "full.md", ".md")
                 if not md_name:
@@ -338,9 +398,7 @@ class MinerUClient:
                 content_list = None
                 content_name = self.pick_archive_member(names, "content_list.json", None)
                 if content_name:
-                    loaded_content = json.loads(
-                        archive.read(content_name).decode("utf-8", errors="replace")
-                    )
+                    loaded_content = json.loads(archive.read(content_name).decode("utf-8", errors="replace"))
                     if isinstance(loaded_content, dict):
                         loaded_content = (
                             loaded_content.get("content_list")
@@ -354,7 +412,7 @@ class MinerUClient:
         except MinerUError:
             raise
         except (OSError, ValueError, zipfile.BadZipFile, requests.RequestException) as exc:
-            logger.exception("MinerU result zip download failed")
+            logger.error("MinerU result zip download failed, error=%s", type(exc).__name__)
             raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED) from exc
 
     def extract_archive_images(
@@ -375,9 +433,9 @@ class MinerUClient:
             if suffix not in IMAGE_SUFFIXES:
                 continue
 
-            original_name = Path(member).name or f"image_{index}{suffix}"
+            original_name = re.sub(r"[^\w.-]", "_", Path(member).name)[:150] or f"image_{index}{suffix}"
             safe_name = self.unique_image_name(original_name, used_names)
-            image_path = images_dir / safe_name
+            image_path = contained_path(images_dir / safe_name, images_dir)
             image_path.write_bytes(archive.read(member))
             mime_type = mimetypes.guess_type(image_path.name)[0] or "application/octet-stream"
             images.append(
@@ -510,18 +568,10 @@ class MinerUClient:
 
         merged: list[dict[str, Any]] = []
         for cluster_rows in clusters:
-            cluster_blocks = [
-                block
-                for row in cluster_rows
-                for block in row.get("blocks", [])
-            ]
+            cluster_blocks = [block for row in cluster_rows for block in row.get("blocks", [])]
             source_kinds = self.unique_visual_kinds(cluster_blocks)
             kind = self.primary_visual_kind(source_kinds)
-            captions = [
-                str(block.get("caption") or "")
-                for block in cluster_blocks
-                if block.get("caption")
-            ]
+            captions = [str(block.get("caption") or "") for block in cluster_blocks if block.get("caption")]
             table_bodies = [
                 str(block.get("table_body") or "")
                 for block in cluster_blocks
@@ -563,32 +613,7 @@ class MinerUClient:
 
         rows: list[dict[str, Any]] = []
         for page_idx, current_blocks in page_blocks.items():
-            parent = list(range(len(current_blocks)))
-
-            def find(index: int) -> int:
-                while parent[index] != index:
-                    parent[index] = parent[parent[index]]
-                    index = parent[index]
-                return index
-
-            def union(left: int, right: int) -> None:
-                root_left = find(left)
-                root_right = find(right)
-                if root_left != root_right:
-                    parent[root_right] = root_left
-
-            for left_index, left in enumerate(current_blocks):
-                for right_index in range(left_index + 1, len(current_blocks)):
-                    right = current_blocks[right_index]
-                    if self.visual_blocks_share_row(left["bbox"], right["bbox"]):
-                        union(left_index, right_index)
-
-            grouped: dict[int, list[dict[str, Any]]] = {}
-            for index, block in enumerate(current_blocks):
-                grouped.setdefault(find(index), []).append(block)
-
-            for row_blocks in grouped.values():
-                row_blocks = sorted(row_blocks, key=self.visual_sort_key)
+            for row_blocks in _visual_components(current_blocks, self.visual_blocks_share_row):
                 bbox = self.union_bboxes([block["bbox"] for block in row_blocks])
                 rows.append(
                     {
@@ -604,43 +629,14 @@ class MinerUClient:
 
     def build_visual_clusters(self, rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
         """Group adjacent visual rows into larger figure clusters."""
-        if not rows:
-            return []
-
-        parent = list(range(len(rows)))
-
-        def find(index: int) -> int:
-            while parent[index] != index:
-                parent[index] = parent[parent[index]]
-                index = parent[index]
-            return index
-
-        def union(left: int, right: int) -> None:
-            root_left = find(left)
-            root_right = find(right)
-            if root_left != root_right:
-                parent[root_right] = root_left
-
-        for left_index, left in enumerate(rows):
-            for right_index in range(left_index + 1, len(rows)):
-                right = rows[right_index]
-                if int(left.get("page_idx") or 0) != int(right.get("page_idx") or 0):
-                    continue
-                if self.visual_rows_should_cluster(left["bbox"], right["bbox"]):
-                    union(left_index, right_index)
-
-        grouped: dict[int, list[dict[str, Any]]] = {}
-        for index, row in enumerate(rows):
-            grouped.setdefault(find(index), []).append(row)
-
-        clusters = [
-            sorted(cluster_rows, key=self.visual_sort_key)
-            for cluster_rows in grouped.values()
+        by_page: dict[int, list[dict[str, Any]]] = {}
+        for row in sorted(rows, key=self.visual_sort_key):
+            by_page.setdefault(int(row.get("page_idx") or 0), []).append(row)
+        return [
+            cluster
+            for page_rows in by_page.values()
+            for cluster in _visual_components(page_rows, self.visual_rows_should_cluster)
         ]
-        return sorted(
-            clusters,
-            key=lambda cluster_rows: self.visual_sort_key(cluster_rows[0]),
-        )
 
     def build_visual_text_blocks(
         self,
@@ -682,9 +678,7 @@ class MinerUClient:
         for row in rows:
             page_idx = int(row.get("page_idx") or 0)
             captions = [
-                str(block.get("caption") or "")
-                for block in row.get("blocks", [])
-                if block.get("caption")
+                str(block.get("caption") or "") for block in row.get("blocks", []) if block.get("caption")
             ]
             attached_bboxes: list[list[float]] = []
             for text_block in text_blocks.get(page_idx, []):
@@ -706,10 +700,7 @@ class MinerUClient:
         if not left_height or not right_height:
             return False
         vertical_overlap = max(0.0, min(left[3], right[3]) - max(left[1], right[1]))
-        return (
-            vertical_overlap / min(left_height, right_height)
-            >= VISUAL_ROW_OVERLAP_THRESHOLD
-        )
+        return vertical_overlap / min(left_height, right_height) >= VISUAL_ROW_OVERLAP_THRESHOLD
 
     def visual_rows_should_cluster(self, left: list[float], right: list[float]) -> bool:
         """Return whether adjacent visual rows should be one figure cluster."""
@@ -791,10 +782,7 @@ class MinerUClient:
 
         left_center = (left[0] + left[2]) / 2.0
         right_center = (right[0] + right[2]) / 2.0
-        return (
-            right[0] <= left_center <= right[2]
-            or left[0] <= right_center <= left[2]
-        )
+        return right[0] <= left_center <= right[2] or left[0] <= right_center <= left[2]
 
     def vertical_gap(self, left: list[float], right: list[float]) -> float:
         """Return the vertical gap between two bboxes."""
@@ -911,24 +899,30 @@ class MinerUClient:
         if pdf_path is None or not pdf_path.exists():
             return None
         try:
-            import fitz
+            import pymupdf as fitz
 
             return fitz.open(pdf_path)
         except ModuleNotFoundError:
-            logger.warning("PyMuPDF is not installed; visual cropping is skipped. Install with: pip install PyMuPDF")
+            logger.warning(
+                "PyMuPDF is not installed; visual cropping is skipped. Install with: pip install PyMuPDF"
+            )
         except Exception:
-            logger.warning("Failed to open PDF for visual cropping; visual crop images are skipped.", exc_info=True)
+            logger.warning(
+                "Failed to open PDF for visual cropping; visual crop images are skipped.", exc_info=True
+            )
             return None
 
     def fitz_matrix(self, zoom: float) -> Any:
         """Create a PyMuPDF matrix without importing fitz at module import time."""
-        import fitz
+        import pymupdf as fitz
 
         return fitz.Matrix(zoom, zoom)
 
-    def bbox_to_pdf_rect(self, bbox: list[float], page_rect: Any, unit_width: float, unit_height: float) -> Any:
+    def bbox_to_pdf_rect(
+        self, bbox: list[float], page_rect: Any, unit_width: float, unit_height: float
+    ) -> Any:
         """Convert a MinerU bbox into a PyMuPDF page rect."""
-        import fitz
+        import pymupdf as fitz
 
         return fitz.Rect(
             page_rect.x0 + max(0.0, bbox[0] / unit_width * page_rect.width),
@@ -982,9 +976,7 @@ class MinerUClient:
     ) -> str:
         """Replace display math blocks with equation images, preserving inline math."""
         equations = [
-            image
-            for image in images
-            if image.get("kind") == "equation" or image.get("contains_equation")
+            image for image in images if image.get("kind") == "equation" or image.get("contains_equation")
         ]
         if not equations:
             return markdown
@@ -1125,9 +1117,7 @@ class MinerUClient:
             alt_text = match.group("alt").strip()
             raw_target = match.group("target").strip().strip("\"'")
             normalized_target = self.normalize_content_path(raw_target)
-            image = image_by_ref.get(normalized_target) or image_by_ref.get(
-                Path(normalized_target).name
-            )
+            image = image_by_ref.get(normalized_target) or image_by_ref.get(Path(normalized_target).name)
             if not image:
                 label = f"图{len(emitted_visuals) + 1}"
                 caption = f"：{alt_text}" if alt_text else ""
@@ -1183,6 +1173,8 @@ class MinerUClient:
 
     def download_bytes(self, url: str, timeout: int) -> bytes:
         """Download bytes with requests first, then curl as a Windows/CDN TLS fallback."""
+        if not _is_artifact_url(url):
+            raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED, recoverable=False)
         last_error: Exception | None = None
 
         for attempt in range(1, 4):
@@ -1193,29 +1185,30 @@ class MinerUClient:
                     stream=True,
                     timeout=(15, timeout),
                 )
-                response.raise_for_status()
-                chunks = [
-                    chunk
-                    for chunk in response.iter_content(chunk_size=1024 * 1024)
-                    if chunk
-                ]
-                return b"".join(chunks)
+                with response:
+                    response.raise_for_status()
+                    data = io.BytesIO()
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if data.tell() + len(chunk) > 256 * 1024**2:
+                            raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED, recoverable=False)
+                        data.write(chunk)
+                    return data.getvalue()
             except requests.RequestException as exc:
                 last_error = exc
                 logger.warning(
-                    "MinerU artifact download with requests failed, attempt=%s url=%s error=%s",
+                    "MinerU artifact download failed, attempt=%s error=%s",
                     attempt,
-                    url,
-                    exc,
+                    type(exc).__name__,
                 )
-                time.sleep(min(2 * attempt, 6))
+                if attempt < 3:
+                    time.sleep(2 * attempt)
 
         try:
             return self.download_bytes_with_curl(url, timeout)
         except MinerUError:
             raise
         except Exception as exc:
-            logger.exception("MinerU artifact download failed after curl fallback")
+            logger.error("MinerU artifact download failed after curl fallback, error=%s", type(exc).__name__)
             if last_error:
                 raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED) from last_error
             raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED) from exc
@@ -1228,6 +1221,11 @@ class MinerUClient:
 
         command = [
             curl_bin,
+            "--disable",
+            "--proto",
+            "=http,https",
+            "--max-filesize",
+            str(256 * 1024**2),
             "-L",
             "--fail",
             "--silent",
@@ -1242,6 +1240,7 @@ class MinerUClient:
             "2",
             "--user-agent",
             "PaperMate/1.0",
+            "--",
             url,
         ]
 
@@ -1253,19 +1252,18 @@ class MinerUClient:
                 timeout=timeout + 30,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            logger.exception("MinerU artifact download with curl failed")
+            logger.error("MinerU artifact download with curl failed, error=%s", type(exc).__name__)
             raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED) from exc
 
         if completed.returncode != 0:
-            stderr = completed.stderr.decode("utf-8", errors="replace")[:1000]
-            logger.error("MinerU artifact curl download failed: %s", stderr)
+            logger.error("MinerU artifact curl download failed, status=%s", completed.returncode)
             raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED)
 
         if not completed.stdout:
             logger.error("MinerU artifact curl download returned empty body")
             raise MinerUError(ErrorCode.MINERU_RESULT_DOWNLOAD_FAILED)
 
-        logger.info("MinerU artifact downloaded with curl fallback: %s", url)
+        logger.info("MinerU artifact downloaded with curl fallback")
         return completed.stdout
 
     def pick_archive_member(

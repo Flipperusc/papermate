@@ -7,7 +7,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -291,8 +290,16 @@ def test_table_modes() -> None:
     assert "medium_group" in modes
     assert "large_rows" in modes
     assert "wide_columns" in modes
-    assert any("row_range" in chunk["tables"][0] for chunk in table_chunks if chunk["tables"][0]["mode"] == "large_rows")
-    assert any("column_range" in chunk["tables"][0] for chunk in table_chunks if chunk["tables"][0]["mode"] == "wide_columns")
+    assert any(
+        "row_range" in chunk["tables"][0]
+        for chunk in table_chunks
+        if chunk["tables"][0]["mode"] == "large_rows"
+    )
+    assert any(
+        "column_range" in chunk["tables"][0]
+        for chunk in table_chunks
+        if chunk["tables"][0]["mode"] == "wide_columns"
+    )
 
 
 def test_legacy_pages() -> None:
@@ -416,6 +423,7 @@ def test_multimodal_chain_metadata_roundtrip() -> None:
             vector_store.embedding_client = FakeEmbeddingClient()
             vector_store.collection = fake_collection
             assert vector_store.add_chunks(saved_chunks) == len(saved_chunks)
+            assert fake_collection.deleted == ["chain-paper:obsolete"]
             vector_metadata = fake_collection.metadatas[0]
             assert "chunk_type" in vector_metadata
             assert "images_json" in vector_metadata
@@ -431,8 +439,19 @@ class FakeCollection:
     def __init__(self) -> None:
         self.documents: list[str] = []
         self.metadatas: list[dict] = []
+        self.deleted: list[str] = []
 
-    def upsert(self, ids: list[str], documents: list[str], embeddings: list[list[float]], metadatas: list[dict]) -> None:
+    def get(self, where: dict, include: list) -> dict:
+        assert where == {"paper_id": "chain-paper"}
+        assert not include
+        return {"ids": [m["chunk_id"] for m in self.metadatas] + ["chain-paper:obsolete"]}
+
+    def delete(self, ids: list[str]) -> None:
+        self.deleted.extend(ids)
+
+    def upsert(
+        self, ids: list[str], documents: list[str], embeddings: list[list[float]], metadatas: list[dict]
+    ) -> None:
         assert len(ids) == len(documents) == len(embeddings) == len(metadatas)
         self.documents = documents
         self.metadatas = metadatas

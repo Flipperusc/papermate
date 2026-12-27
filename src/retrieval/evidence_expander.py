@@ -8,7 +8,6 @@ from typing import Any
 from src.db import get_paper_chunks
 from src.logger import get_logger
 
-
 logger = get_logger(__name__)
 
 
@@ -20,7 +19,7 @@ class EvidenceExpander:
         window: int = 1,
         chunk_loader: Callable[[str], list[dict[str, Any]]] = get_paper_chunks,
     ) -> None:
-        self.window = max(0, int(window or 0))
+        self.window = min(10, max(0, int(window or 0)))
         self.chunk_loader = chunk_loader
 
     def expand(self, paper_id: str, core_chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -43,7 +42,17 @@ class EvidenceExpander:
             return core_results
 
         try:
-            all_chunks = self.chunk_loader(paper_id)
+            if self.chunk_loader is get_paper_chunks:
+                indices = {
+                    index + delta
+                    for chunk in core_results
+                    if (index := _safe_int(chunk.get("chunk_index"))) is not None
+                    for delta in range(-self.window, self.window + 1)
+                    if delta and index + delta >= 0
+                }
+                all_chunks = get_paper_chunks(paper_id, indices)
+            else:
+                all_chunks = self.chunk_loader(paper_id)
         except Exception as exc:
             logger.warning("Neighbor expansion failed to load chunks. paper_id=%s error=%s", paper_id, exc)
             return core_results

@@ -13,14 +13,13 @@ if str(ROOT_DIR) not in sys.path:
 
 from src.mineru_client import MinerUClient
 
-
 ONE_PIXEL_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
 )
 
 
 def make_fixture_pdf(path: Path) -> None:
-    import fitz
+    import pymupdf as fitz
 
     document = fitz.open()
     for page_index in range(4):
@@ -203,7 +202,7 @@ def main() -> None:
         test_merge_and_markdown_rewrite_without_pdf(tmp_path)
 
         try:
-            import fitz  # noqa: F401
+            import pymupdf as fitz  # noqa: F401
         except ImportError:
             print("PyMuPDF is not installed; skipped real PDF crop assertions.")
             print("MinerU visual normalization smoke tests passed.")

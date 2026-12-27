@@ -1,187 +1,162 @@
-# PaperMate 云服务器部署
+# PaperMate 单机部署与恢复
 
-推荐使用 Docker Compose 部署。下面以 Ubuntu 22.04/24.04 云服务器为例。
+推荐在一台带本地持久磁盘的主机上运行一个 Web 服务和一个默认 worker。二者共享同一套 SQLite、PDF、解析结果与本地索引。仓库提供的 Compose 配置仅把 Web 端口映射到主机回环地址。远程访问请由受控的 HTTPS 入口转发。
 
-## 1. 准备服务器
+如果已有数据，先读[升级已有实例](#升级已有实例)。原生 Python 启动方法见 [README](README.md#第一次启动)。
 
-在云厂商控制台放行 TCP 端口：
+## 首次部署
 
-- 直接访问：放行 `8501`
-- 使用 Nginx 反向代理：放行 `80` 和 `443`
-
-安装 Docker：
+以下命令在 Linux 主机上的仓库根目录执行，要求已安装 Docker 与支持 `--wait` 的 Compose 插件。用拥有这个目录的普通部署账户操作。先确认当前目录、挂载点、可用空间和端口。
 
 ```bash
-sudo apt update
-sudo apt install -y ca-certificates curl git
-curl -fsSL https://get.docker.com | sudo sh
-sudo usermod -aG docker $USER
-```
-
-重新登录服务器后确认：
-
-```bash
-docker --version
+pwd
 docker compose version
+df -h .
+id
+umask 077
+mkdir -p data logs backups
+if [ ! -e .env ]; then
+  cp .env.example .env
+  printf '\nPAPERMATE_UID=%s\nPAPERMATE_GID=%s\n' "$(id -u)" "$(id -g)" >> .env
+fi
 ```
 
-## 2. 上传项目
+### 配置
 
-可以用 Git，也可以直接用 `scp`/SFTP 上传整个 `papermate` 目录。
+- Compose 设定 `APP_ENV=production`，默认关闭自助注册。建议保留该设置并用维护命令创建账户。需要邀请注册时，同时配置 `PAPERMATE_ALLOW_REGISTRATION=true` 和单独的 `PAPERMATE_REGISTRATION_CODE`。
+- 如只在本机解析和搜索，将 `PAPERMATE_OFFLINE=true` 写入 `.env`。在线模式只开启获准使用的提供方。`PDF_PARSE_PROVIDER=auto` 在存在 MinerU 凭据时会上传 PDF。若仍要本地抽取文本，请显式使用 `pymupdf`。
+- 处理问答反馈需要独立的 `PAPERMATE_ADMIN_PASSWORD`。旧环境的 `PAPERMATE_APP_PASSWORD` 仅作为该项的兼容回退。普通登录仍使用个人账户密码。
+- 默认的 `DATA_DIR=data` 和 `LOG_DIR=logs` 对应容器中的 `/app/data` 和 `/app/logs`。修改路径时，确认两个服务中的实际绝对路径和挂载一致。不要将 Windows 路径写进 Linux 容器。
+- 未设置 UID 和 GID 时，两个容器按 `10001:10001` 运行。现有目录应按实际属主填写环境变量，保证数据、日志与备份目录可写。部署账户和容器均使用非 root 身份。
+- 同时保护 `.env`、数据库、原文、备份和日志。日志可能包含论文标识、路径和服务错误上下文。不要公开日志、完整环境或展开后的 Compose 配置。
+
+### 启动和验收
 
 ```bash
-git clone <your-repo-url> papermate
-cd papermate
+docker compose config --quiet
+docker compose up --build -d --wait --wait-timeout 150
+docker compose ps
+curl -fsS http://127.0.0.1:8501/_stcore/health
+docker compose exec -T papermate-worker python scripts/worker_health.py
+docker compose exec -T papermate python scripts/doctor_backend.py
 ```
 
-如果不是 Git 项目，把本地目录上传到服务器后进入目录即可。
+如果更改过 `PAPERMATE_HOST_PORT`，把主机侧 `curl` 端口换成实际值。Web 检查应返回 `ok`，worker 检查须列出 `parse`、`index`、`translate`、`card` 和 `eval`。诊断脚本会执行目录写入探测和必要的数据库初始化，`--json` 输出结构化结果，`--strict` 也将警告视为失败。主动关闭的在线服务请结合当前配置判断。
 
-## 3. 配置环境变量
+在交互终端创建首个账户，下面的 `reader01` 是示例用户名，密码通过隐藏提示输入。生产环境新密码至少 12 位。此命令需要终端，保留默认 TTY。
 
 ```bash
-cp .env.example .env
-nano .env
+docker compose exec papermate python scripts/provision_user.py reader01
 ```
 
-至少填写这些值：
+首次登录会创建个人团队和项目。要加入已有团队，请由该团队管理员按用户名添加。新建账户不会自动获得已有团队或归属不明的历史论文。完成部署后，用一份可用于测试的文本型 PDF 检查导入、任务完成、原文查找、页码跳转和笔记回读。
 
-```env
-PAPERMATE_APP_PASSWORD=your_strong_login_password
+## 反向代理
 
-MINERU_API_TOKEN=your_mineru_api_token
-
-DEEPSEEK_API_KEY=your_deepseek_api_key
-DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-v4-pro
-
-EMBEDDING_PROVIDER=zhipu
-EMBEDDING_MODEL=embedding-3
-EMBEDDING_API_KEY=your_zhipu_api_key
-EMBEDDING_BASE_URL=https://open.bigmodel.cn/api/paas/v4
-EMBEDDING_DIMENSIONS=2048
-```
-
-`PAPERMATE_APP_PASSWORD` 是云端访问密码。公开部署时不要留空。
-
-## 4. 启动服务
-
-```bash
-docker compose up -d --build
-```
-
-查看日志：
-
-```bash
-docker compose logs -f papermate
-```
-
-访问：
-
-```text
-http://服务器公网IP:8501
-```
-
-## 5. 数据持久化和备份
-
-Docker Compose 已把以下目录挂载到宿主机：
-
-- `./data:/app/data`
-- `./logs:/app/logs`
-
-这些内容会保留在服务器项目目录中：
-
-- `data/papermate.db`：SQLite 数据库
-- `data/uploads/`：上传的 PDF
-- `data/chroma_db/`：Chroma 向量库
-- `data/mineru_outputs/`：MinerU Markdown 和图片
-- `logs/app.log`：应用日志
-
-备份示例：
-
-```bash
-tar -czf papermate-backup-$(date +%F).tar.gz data logs .env
-```
-
-## 6. 更新版本
-
-```bash
-git pull
-docker compose up -d --build
-```
-
-如果不是 Git 项目，重新上传文件后执行：
-
-```bash
-docker compose up -d --build
-```
-
-## 7. Nginx 反向代理可选
-
-如果你有域名，例如 `papermate.example.com`，可以用 Nginx 转发到本机 `8501`。
+下面的 `location` 放入已有证书、域名和访问控制的 Nginx HTTPS 虚拟主机。`map` 放在 `http` 层，整个应用使用站点根路径。若改了端口，保持 `proxy_pass` 与主机映射一致。代理上传上限为 multipart 留有余量，单篇仍由 PaperMate 限制。
 
 ```nginx
-server {
-    listen 80;
-    server_name papermate.example.com;
+map $http_upgrade $papermate_connection {
+    default upgrade;
+    ''      close;
+}
 
-    client_max_body_size 200m;
-
-    location / {
-        proxy_pass http://127.0.0.1:8501;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-    }
+# Add this block inside the HTTPS server.
+location / {
+    proxy_pass http://127.0.0.1:8501;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $papermate_connection;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 900s;
+    proxy_send_timeout 900s;
+    proxy_buffering off;
+    client_max_body_size 210m;
 }
 ```
 
-生产环境建议再用 Certbot 配 HTTPS。
+应用前检查 Nginx 配置，验证 HTTPS 登录、WebSocket 长连接、上传和下载。不要为解决代理错误关闭 XSRF 保护。不要为 `data`、`logs` 或备份配置静态文件路由。
 
-## 8. 查看用户反馈
+## 只读核查
 
-推荐方式：打开 PaperMate 页面，在侧边栏进入“反馈记录”页面。
+在升级前查看现有表结构、缺列和队列状态时可运行 `python scripts/doctor_backend.py --read-only`。它会跳过写入探测和迁移，以 SQLite 只读连接打开已存在的数据库。数据库缺失时会返回错误。旧库缺少新版字段时也会显示错误，应结合版本差异查看，先不要对原库执行迁移。
 
-该页面包含：
+新版本完成迁移后，可在暂停写入时运行 `python scripts/doctor_backend.py --check-files --json`。容器内运行时在命令前加上 `docker compose exec -T papermate`。此模式自动使用只读连接，检查 SQLite、外键、PDF 长度及已存摘要、已发布的 Markdown 和图片路径，以及明确标记为 BM25 的索引是否与正文一致。报告给出错误计数和最多 20 个论文编号。旧论文缺少摘要时只检查 PDF 路径与长度，`pdf_digests_verified` 是实际通过摘要校验的篇数。大库会逐篇读取 PDF 和关键词索引，应避开业务高峰。
 
-- 用户反馈列表
-- 负面反馈数量
-- Bad Case 列表
-- 对应问题、回答、反馈类型、补充说明和关联论文
+检查不修复数据，也不加载 Chroma 或请求外部模型。备份归档完整性和库内引用一致性是两项独立检查。缺失附件需核对挂载或历史备份，关键词索引不一致可在论文库重建。`--strict` 会让警告也返回非零退出码。
 
-也可以直接在服务器上用 Python 查询 SQLite：
+## 可选的论文库正文加速
 
-```bash
-docker compose exec papermate python -c "from src.feedback_service import list_feedback_records, list_bad_cases; print(list_feedback_records(20)); print(list_bad_cases(20))"
-```
+论文库中的“搜索正文”默认直接匹配 SQLite 中的论文片段。文献积累较多、经常搜索人名或实验编号时，可用下列维护命令建立跨论文的候选索引。单篇阅读器的关键词检索继续使用 BM25。两种索引可分别维护。
 
-## 9. 常用排查
-
-容器状态：
+索引需要 SQLite 提供 FTS5 和 trigram 支持，会占用额外空间并增加写入开销。`status` 仅读取数据库。首次建立、重建或停用前，请等待运行中的任务结束，按下节停服并备份。使用与应用相同的配置和 Python 解释器。
 
 ```bash
-docker compose ps
+python scripts/library_search_index.py status
+python scripts/library_search_index.py build
+python scripts/doctor_backend.py --check-files
 ```
 
-应用日志：
+`enabled` 表示启用，`disabled` 表示保留普通搜索。更新或删除片段时，数据库会同步更新候选索引。高频词、少于三个字符的查询仍可直接查原文。`--check-files` 会检查片段和索引映射是否一致。需要修复映射或显示 `incomplete` 时，停服备份后再次执行 `build`。若提示 `conflict`，请先检查同名对象，工具不会覆盖它们。
+
+备份中包含该索引。迁移到不支持 FTS5 trigram 的 SQLite 环境前，先在原环境停服备份，运行 `python scripts/library_search_index.py disable`，再创建用于迁移的新备份。`disable` 只移除加速表和同步触发器，保留论文、片段和笔记。若已在目标环境看到 `unavailable`，请切回支持该功能的 SQLite 版本处理。
+
+## 停服备份
+
+1. 暂停新操作，确认团队和项目，等待运行中任务结束。若有多位用户，通知他们保存草稿。检查任务中心或诊断输出，特别注意尚未到期的重试任务。
+2. 停止所有会写入这套数据的进程，包括单独启动的脚本。默认备份工具要求数据库位于 `DATA_DIR` 内，PDF、Markdown、MinerU、BM25 和 Chroma 目录也必须是其普通子目录。
+3. 预留数据库快照、归档文件及校验所需的临时空间。以下命令适用于已经包含 `scripts/backup_runtime.py` 的 Compose 镜像。分步执行，遇到失败停止。
 
 ```bash
-docker compose logs -f papermate
-tail -f logs/app.log
+docker compose stop papermate papermate-worker
+archive="papermate-$(date -u +%Y%m%dT%H%M%SZ).zip"
+docker compose run --rm --no-deps -v "$PWD/backups:/app/backups" papermate \
+  python scripts/backup_runtime.py create --output "/app/backups/$archive"
+docker compose run --rm --no-deps -v "$PWD/backups:/app/backups:ro" papermate \
+  python scripts/backup_runtime.py verify "/app/backups/$archive"
 ```
 
-重新启动：
+原生安装使用同一套配置，在停止 Web 和 worker 后运行 `python scripts/backup_runtime.py create`。默认存入项目的 `backups` 目录。用 `python scripts/backup_runtime.py verify 备份文件路径` 重新检查。
+
+工具用 SQLite 备份接口获取含已提交 WAL 变更的快照，记录文件大小和 SHA-256，解包检查数据库完整性及外键。存在运行任务、目录链接、备份期间数据变化、同名目标或校验失败时，先解决原因再备份。工具没有覆盖自定义外部数据目录和其他业务文件。单独保管对应代码版本、环境配置与凭据。归档包含账户和研究内容，需要受控存储，校验和不能代替可信来源与加密保护。
+
+仅进行例行备份时，验证完毕后执行 `docker compose up -d --wait --wait-timeout 150`，再复查两项健康检查。
+
+## 升级已有实例
+
+- 记录当前代码提交、镜像、配置和实际挂载。先停止写入并完成备份。旧镜像没有备份脚本时，在停服状态下用原有工具对完整数据卷做快照，保留 SQLite 主文件、可能存在的 WAL 和全部附件。确认可恢复后再继续。
+- 核对 `git status --short --branch`、`git branch -vv` 和目标分支。确认工作树干净、上游正确且可以快进后，执行 `git pull --ff-only --no-rebase --no-autostash`。存在本地变更、分叉或部署使用固定版本时，按该实例的发布流程处理。
+- 比较 `.env.example` 与当前配置的变量名，保留已有值。旧版使用 root 写入的挂载目录需要按实际属主检查容器读写权限。新增的 Compose 配置默认关闭注册、仅监听主机回环地址，检查原访问入口。
+- 执行首次部署中的构建和验收命令。启动和诊断可能升级数据库。迁移遇到无法安全保留的未知字段会中止，先保留原库和错误信息。检查历史论文归属、用户权限、PDF 和译文路径、笔记、卡片与检索。无法确定归属的旧记录需要管理员根据真实来源处理。
+- 升级检索逻辑后可在论文库分批重建索引。保留原始 PDF，确认新索引能查回代表性问题，再继续下一批。改变解析或分块方式时才需要重新解析，成功后旧译文会解除关联。
+
+## 恢复演练和回退
+
+只使用可信备份。下面的 `archive` 沿用备份步骤中的文件名，也可以在新的终端中先把它设为要恢复的真实文件名。目标必须不存在。恢复会先检查所有文件，再把校验通过的结果放入新目录，当前服务路径保持不变。
 
 ```bash
-docker compose restart papermate
+test -n "$archive" && test -f "backups/$archive" &&
+docker compose run --rm --no-deps -v "$PWD/backups:/app/backups" papermate \
+  python scripts/backup_runtime.py restore "/app/backups/$archive" --to /app/backups/restored-data
 ```
 
-完全重建：
+原生安装可运行 `python scripts/backup_runtime.py restore 备份文件路径 --to backups/restored-data`。核对恢复报告的论文数、数据库及附件。需要正式切换时，停止全部写入，另行保留当前数据，将恢复目录接到原有数据挂载点，并使用匹配的代码和配置启动。数据库中的文件引用可能是绝对路径，恢复工具不改写这些引用。换主机或从 Windows 迁移到容器时，应单独验证路径映射，避免直接覆盖。
 
-```bash
-docker compose down
-docker compose up -d --build
-```
+需要回退时，同步还原迁移前的数据和对应版本的镜像。再次检查健康状态、账户、权限、原文、索引和队列后再开放访问。恢复后请保留原数据，直到完成业务核验。
+
+## 运行排查
+
+| 症状 | 检查顺序 |
+| --- | --- |
+| 能登录但一直等待 | `docker compose ps`，再执行 worker 心跳检查。确认两个容器使用相同的数据库与目录，查看 `docker compose logs --tail=100 papermate-worker` |
+| 提示数据库或目录不可写 | 核对挂载点、UID/GID、磁盘空间和父目录权限。不要通过开放所有目录权限处理 |
+| PDF 没有可提取文字 | 本地解析需要文本层。可直接在页面查看 PDF，或在有授权时配置 OCR 服务后重新解析 |
+| 只能关键词检索 | 核对向量凭据、维度、模型和任务结果。修正后重建索引 |
+| 反馈页无法打开 | 检查当前团队角色、管理密码是否已配置及配置是否已重载。修改 `.env` 后重新创建容器 |
+| 页面重连或大文件上传失败 | 检查 WebSocket 转发、主机端口、代理超时及上传限制 |
+| 需要回收孤立文件 | 停服并完成备份，运行 `python scripts/cleanup_runtime_data.py` 预览。核对范围后才考虑 `--apply`。该脚本不会重建或清空 Chroma |
+
+`scripts/worker.py --recover-running` 会主动重排运行中的任务，仅在确认所有原执行进程都已停止后使用。通常只需启动默认 worker 并等待过期任务恢复。

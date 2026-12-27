@@ -1,5 +1,5 @@
 [server]
-address = "0.0.0.0"
+address = "127.0.0.1"
 port = 8501
 headless = true
 maxUploadSize = 200
@@ -8,10 +8,14 @@ enableXsrfProtection = true
 [browser]
 gatherUsageStats = false
 
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"
+
 [theme]
 base = "light"
-primaryColor = "#10a37f"
-backgroundColor = "#f7f7f5"
+primaryColor = "#116b5d"
+backgroundColor = "#f8f9f6"
 secondaryBackgroundColor = "#ffffff"
-textColor = "#202123"
+textColor = "#192f32"
 font = "sans serif"

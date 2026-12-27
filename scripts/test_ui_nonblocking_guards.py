@@ -1,300 +1,194 @@
-"""Smoke tests for UI non-blocking guardrails."""
+"""Regression checks for bounded document reads, navigation and status refresh."""
 
 from __future__ import annotations
 
 import sys
-import tempfile
 from pathlib import Path
-from typing import Any
-
+from unittest.mock import MagicMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT))
 
-import app  # noqa: E402
+from src.evaluation import citation_report
+from src.summary_pipeline import SummaryPipeline
+from ui import common, jobs, reader, workspace
+from ui.common import Workspace
+from ui.document import render_markdown
 
-
-class FakeStreamlit:
-    """Minimal Streamlit stub for render_pdf_viewer's unloaded path."""
-
-    def __init__(self) -> None:
-        self.session_state: dict[str, Any] = {}
-        self.messages: list[str] = []
-        self.rerun_called = False
-
-    def warning(self, message: str) -> None:
-        self.messages.append(message)
-
-    def caption(self, message: str) -> None:
-        self.messages.append(message)
-
-    def button(self, *args: Any, **kwargs: Any) -> bool:
-        return False
-
-    def info(self, message: str) -> None:
-        self.messages.append(message)
-
-    def rerun(self) -> None:
-        self.rerun_called = True
+CTX = Workspace(1, "User", 9, "Team", 12, "Project", "owner", 1)
+PAPER = dict(
+    paper_id="p1",
+    parse_status="succeeded",
+    index_status="running",
+    translation_status="not_started",
+    team_id=9,
+    page_count=2,
+    markdown_path="v1",
+)
+CONTENT = {"chunks": [], "parsed_pdf": {"markdown": "Some text", "images": []}}
 
 
-def main() -> None:
-    test_workspace_reload_decision()
-    test_pdf_viewer_is_lazy_by_default()
-    test_queue_lane_states_show_only_running_content_and_manager_rows()
-    test_workspace_auto_refreshes_once_when_parse_and_index_finish()
-    test_index_state_prefers_fresh_database_status()
-    test_upload_pipeline_enqueues_parse_and_waiting_index()
-    print("ui nonblocking guard tests passed")
+def fake_streamlit():
+    instance = MagicMock()
+    instance.session_state = {}
+    instance.button.return_value = False
+    return instance
 
 
-def test_workspace_reload_decision() -> None:
-    processed = {
-        "saved_file": {"paper_id": "paper-1"},
-        "parse_status": "running",
-        "chunks": [],
-    }
-    running_paper = {
-        "paper_id": "paper-1",
-        "updated_at": "2026-05-24 10:00:00",
-        "parse_status": "running",
-        "index_status": "queued",
-        "translation_status": "not_started",
-    }
-    assert not app.should_reload_processed_pdf(processed, running_paper)
-
-    succeeded_paper = dict(running_paper, parse_status="succeeded", updated_at="2026-05-24 10:01:00")
-    assert app.should_reload_processed_pdf(processed, succeeded_paper)
-
-    loaded = {
-        "saved_file": {"paper_id": "paper-1"},
-        "parse_status": "succeeded",
-        "chunks": [{"chunk_id": "paper-1:0000", "text": "ready"}],
-    }
-    index_changed = dict(succeeded_paper, index_status="running", updated_at="2026-05-24 10:02:00")
-    assert not app.should_reload_processed_pdf(loaded, index_changed)
-    assert app.paper_status_signature(succeeded_paper) != app.paper_status_signature(index_changed)
+def test_document_cache():
+    with (
+        patch.object(common, "st", fake_streamlit()),
+        patch.object(common, "paper_to_processed_pdf", return_value=CONTENT) as load,
+    ):
+        opened = common.paper_content(PAPER)
+        ready = dict(PAPER, index_status="succeeded", updated_at="later")
+        assert common.paper_content(ready) is opened and load.call_count == 1
+        assert jobs.processing_state(PAPER) != jobs.processing_state(ready)
+        common.paper_content(dict(ready, markdown_path="v2"))
+        common.paper_content(dict(ready, paper_id="p2"))
+        assert load.call_count == 3
 
 
-def test_pdf_viewer_is_lazy_by_default() -> None:
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        pdf_path = Path(tmp_dir) / "sample.pdf"
-        pdf_path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+def test_lazy_pdf():
+    fake = fake_streamlit()
+    fake.segmented_control.return_value = "原文"
+    with (
+        patch.object(reader, "st", fake),
+        patch.object(reader, "_reader_actions", return_value=("", "section")),
+        patch.object(reader, "_existing", return_value=None),
+        patch.object(reader, "pdf_page") as render,
+        patch.object(reader, "_display_text", return_value=("paper", [])),
+        patch.object(Path, "read_bytes", side_effect=AssertionError("eager file read")),
+    ):
+        reader.render_reader(CTX, PAPER, {})
+        render.assert_not_called()
+        fake.segmented_control.return_value = "PDF"
+        with patch.object(reader, "_existing", return_value=Path(__file__)):
+            render.return_value = (b"png", 2)
+            fake.number_input.return_value = 1
+            reader.render_reader(CTX, PAPER, {})
+            reader.render_reader(CTX, PAPER, {})
+            render.assert_called_once_with(PAPER, 1)
+            fake.number_input.return_value = 2
+            reader.render_reader(CTX, PAPER, {})
+            render.assert_called_with(PAPER, 2)
 
-        fake_st = FakeStreamlit()
-        original_st = app.st
-        original_read_bytes = Path.read_bytes
 
-        def fail_if_read(path: Path) -> bytes:
-            raise AssertionError(f"PDF bytes were read before explicit load: {path}")
+def test_refresh():
+    class Rerun(Exception):
+        pass
 
+    ready = dict(PAPER, index_status="partial")
+    fake = fake_streamlit()
+    fake.rerun.side_effect = Rerun
+    with (
+        patch.object(jobs, "st", fake),
+        patch.object(jobs, "paper_access_snapshot", return_value=ready),
+        patch.object(Workspace, "ensure_current") as guard,
+    ):
         try:
-            app.st = fake_st
-            Path.read_bytes = fail_if_read  # type: ignore[method-assign]
-            app.render_pdf_viewer(str(pdf_path))
-        finally:
-            Path.read_bytes = original_read_bytes  # type: ignore[method-assign]
-            app.st = original_st
+            jobs.watch_paper.__wrapped__(CTX, "p1", jobs.processing_state(PAPER))
+        except Rerun:
+            pass
+        jobs.watch_paper.__wrapped__(CTX, "p1", jobs.processing_state(ready))
+        fake.rerun.assert_called_once()
+        assert guard.call_count == 2
+        assert "单路可检索" in fake.html.call_args.args[0]
+    with (
+        patch.object(workspace, "st", fake),
+        patch.object(workspace, "watch_paper") as watch,
+        patch.object(workspace, "paper_task_states", return_value={}),
+    ):
+        workspace._processing_panel(CTX, ready)
+        watch.assert_not_called()
+        workspace._processing_panel(CTX, PAPER)
+        watch.assert_called_once()
+    waiting = {"job_type": "index", "status": "queued", "paper_parse_status": "running"}
+    assert jobs._wait_reason(waiting) == "等待 PDF 解析完成"
+    assert "自动重试" in jobs._wait_reason(dict(waiting, next_run_at="later"))
 
-        assert any("点击后再读取" in message for message in fake_st.messages)
+
+def test_session_fences():
+    class Rerun(Exception):
+        pass
+
+    fake = fake_streamlit()
+    fake.rerun.side_effect = Rerun
+    fake.session_state.update(account={"user_id": 1}, scope=CTX.scope)
+    produce = MagicMock(return_value=b"data")
+    with (
+        patch.object(common, "st", fake),
+        patch.object(common, "get_user_by_id", return_value={"session_version": 1}) as account,
+        patch.object(common, "get_user_team_role", return_value="owner") as membership,
+    ):
+        download = CTX.download(produce)
+        assert download() == b"data"
+        CTX.ensure_current()
+        for role, version in [(None, 1), ("viewer", 1), ("owner", 2)]:
+            membership.return_value = role
+            account.return_value = {"session_version": version}
+            for fn, error in ((download, PermissionError), (CTX.ensure_current, Rerun)):
+                try:
+                    fn()
+                except error:
+                    pass
+                else:
+                    raise AssertionError("Stale authority remained usable")
+        assert "account" not in fake.session_state
+        account.return_value = {"session_version": 1}
+        try:
+            download()
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("Download survived logout")
+        produce.assert_called_once()
 
 
-def test_queue_lane_states_show_only_running_content_and_manager_rows() -> None:
-    running_job = {
-        "job_id": 10,
-        "job_type": "parse",
-        "status": "running",
-        "file_name": "running-paper.pdf",
-        "attempt_count": 1,
-        "max_attempts": 3,
+def test_reading_guide():
+    rows = [
+        {
+            "chunk_id": "abstract",
+            "text": "The key result concerns text retrieval.",
+            "section_title": "Abstract",
+        },
+        {
+            "chunk_id": "refs",
+            "text": "References must not be passed off as results.",
+            "section_title": "References",
+        },
+        {
+            "chunk_id": "results",
+            "text": "The study reports 91.3 percent recall. Additional details.",
+            "section_title": "Results",
+        },
+    ]
+    excerpts = SummaryPipeline.highlights(rows)
+    assert [item["chunk_id"] for item in excerpts] == ["abstract", "results"]
+    assert excerpts[-1]["text_preview"] == "The study reports 91.3 percent recall."
+    assert citation_report("[片段1] [片段9] 【片段 1】", [{"citation_id": 1}]) == {
+        "matched": [1],
+        "unknown": [9],
     }
-    queued_job = {
-        "job_id": 11,
-        "job_type": "parse",
-        "status": "queued",
-        "file_name": "queued-paper.pdf",
-        "attempt_count": 0,
-        "max_attempts": 3,
-    }
-    blocked_job = {
-        "job_id": 12,
-        "job_type": "index",
-        "status": "queued",
-        "file_name": "waiting-index.pdf",
-        "paper_id": "paper-12",
-        "paper_parse_status": "running",
-        "queue_block_reason": "waiting_for_parse",
-        "attempt_count": 0,
-        "max_attempts": 3,
-    }
-
-    running_html = app.render_queue_lane("解析队列", running_job)
-    queued_html = app.render_queue_lane("解析队列", queued_job)
-    blocked_html = app.render_queue_lane("索引队列", blocked_job)
-    grouped = app.queue_jobs_by_type([running_job, queued_job, blocked_job])
-    manager_html = app.render_queue_manager_groups([running_job, queued_job, blocked_job])
-
-    assert "running-paper.pdf" in running_html
-    assert "运行中" in running_html
-    assert "queued-paper.pdf" not in queued_html
-    assert "waiting-index.pdf" not in blocked_html
-    assert "空闲" in queued_html
-    assert "空闲" in blocked_html
-    assert [int(job["job_id"]) for job in grouped["parse"]] == [10, 11]
-    assert [int(job["job_id"]) for job in grouped["index"]] == [12]
-    assert "解析任务" in manager_html
-    assert "索引任务" in manager_html
-    assert "pm_delete_queue_job=11" in manager_html
-    assert "pm_delete_queue_job=12" in manager_html
-    assert "pm_delete_queue_job=10" not in manager_html
-    assert "等待 PDF 解析完成" in manager_html
 
 
-def test_workspace_auto_refreshes_once_when_parse_and_index_finish() -> None:
-    fake_st = FakeStreamlit()
-    fake_st.session_state["pm_nav_page"] = "📄 论文工作台"
-    fake_st.session_state["processed_pdf"] = {
-        "saved_file": {"paper_id": "paper-done"},
-        "parse_status": "running",
-        "index_status": "queued",
-        "chunks": [],
-    }
-    fake_st.session_state["index_state_paper-done"] = {"vector": "排队中", "bm25": "排队中"}
-    completed_paper = {
-        "paper_id": "paper-done",
-        "parse_status": "succeeded",
-        "index_status": "succeeded",
-        "updated_at": "2026-05-28 20:00:00",
-    }
-    refresh_calls: list[str] = []
-
-    original_st = app.st
-    original_get_accessible_paper = app.get_accessible_paper
-    original_refresh_workspace_paper = app.refresh_workspace_paper
-    try:
-        app.st = fake_st
-        app.get_accessible_paper = lambda paper_id, user_id: completed_paper
-
-        def fake_refresh_workspace_paper(processed_pdf: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-            refresh_calls.append(str((processed_pdf.get("saved_file") or {}).get("paper_id") or ""))
-            processed_pdf["parse_status"] = "succeeded"
-            processed_pdf["index_status"] = "succeeded"
-            processed_pdf["chunks"] = [{"chunk_id": "paper-done:0000"}]
-            return processed_pdf, completed_paper
-
-        app.refresh_workspace_paper = fake_refresh_workspace_paper
-        app.maybe_auto_refresh_workspace_after_completion(7)
-        assert fake_st.rerun_called
-        assert refresh_calls == ["paper-done"]
-        assert "index_state_paper-done" not in fake_st.session_state
-
-        fake_st.rerun_called = False
-        app.maybe_auto_refresh_workspace_after_completion(7)
-        assert not fake_st.rerun_called
-        assert refresh_calls == ["paper-done"]
-    finally:
-        app.st = original_st
-        app.get_accessible_paper = original_get_accessible_paper
-        app.refresh_workspace_paper = original_refresh_workspace_paper
-
-
-def test_index_state_prefers_fresh_database_status() -> None:
-    fake_st = FakeStreamlit()
-    fake_st.session_state["index_state_paper-db"] = {"vector": "排队中", "bm25": "排队中"}
-    original_st = app.st
-    original_current_user_id = app.current_user_id
-    original_get_accessible_paper = app.get_accessible_paper
-
-    try:
-        app.st = fake_st
-        app.current_user_id = lambda: 7
-        app.get_accessible_paper = lambda paper_id, user_id: {
-            "paper_id": paper_id,
-            "index_status": "succeeded",
-        }
-        state = app.local_index_state("paper-db")
-    finally:
-        app.st = original_st
-        app.current_user_id = original_current_user_id
-        app.get_accessible_paper = original_get_accessible_paper
-
-    assert state == {"vector": "已构建", "bm25": "已构建"}
-
-
-def test_upload_pipeline_enqueues_parse_and_waiting_index() -> None:
-    paper = {
-        "paper_id": "paper-auto",
-        "team_id": 3,
-        "project_id": 5,
-        "save_path": "data/uploads/paper-auto.pdf",
-        "parse_status": "not_started",
-        "index_status": "unknown",
-    }
-    jobs: list[dict[str, Any]] = []
-    status_updates: list[tuple[str, dict[str, Any]]] = []
-
-    original_st = app.st
-    original_current_user_id = app.current_user_id
-    original_latest_job_for_paper = app.paper_workflow.latest_job_for_paper
-    original_enqueue_job = app.paper_workflow.enqueue_job
-    original_update_paper_status = app.paper_workflow.update_paper_status
-
-    def fake_latest_job_for_paper(team_id: int, paper_id: str, job_type: str | None = None) -> dict[str, Any] | None:
-        return None
-
-    def fake_enqueue_job(
-        job_type: str,
-        user_id: int,
-        team_id: int,
-        project_id: int | None = None,
-        paper_id: str | None = None,
-        payload: dict[str, Any] | None = None,
-        max_attempts: int = 3,
-    ) -> int:
-        job_id = 100 + len(jobs) + 1
-        jobs.append(
-            {
-                "job_id": job_id,
-                "job_type": job_type,
-                "user_id": user_id,
-                "team_id": team_id,
-                "project_id": project_id,
-                "paper_id": paper_id,
-                "payload": payload or {},
-                "max_attempts": max_attempts,
-            }
-        )
-        return job_id
-
-    def fake_update_paper_status(paper_id: str, **fields: Any) -> None:
-        status_updates.append((paper_id, fields))
-
-    try:
-        app.st = FakeStreamlit()
-        app.current_user_id = lambda: 9
-        app.paper_workflow.latest_job_for_paper = fake_latest_job_for_paper
-        app.paper_workflow.enqueue_job = fake_enqueue_job
-        app.paper_workflow.update_paper_status = fake_update_paper_status
-
-        pipeline = app.enqueue_upload_processing_pipeline(paper)
-    finally:
-        app.st = original_st
-        app.current_user_id = original_current_user_id
-        app.paper_workflow.latest_job_for_paper = original_latest_job_for_paper
-        app.paper_workflow.enqueue_job = original_enqueue_job
-        app.paper_workflow.update_paper_status = original_update_paper_status
-
-    assert pipeline["parse_job_id"] == 101
-    assert pipeline["index_job_id"] == 102
-    assert [job["job_type"] for job in jobs] == ["parse", "index"]
-    assert jobs[0]["payload"]["include_images"] is False
-    assert jobs[0]["payload"]["auto_index"] is False
-    assert jobs[1]["payload"]["waiting_for_parse"] is True
-    assert ("paper-auto", {"parse_status": "queued", "index_status": "queued"}) in status_updates
-    assert ("paper-auto", {"index_status": "queued"}) in status_updates
-    assert app.upload_processing_message(False, pipeline).startswith("已保存到论文库")
+def test_display_safety():
+    html = render_markdown(
+        '# Paper\n\n$x^2$\n\n<script>unsafe()</script><a href="javascript:bad()">click</a>'
+        '<img src="https://example.invalid/pixel" onerror="alert(0)">'
+    )
+    assert "<math" in html and "<h1" in html
+    assert all(
+        forbidden not in html
+        for forbidden in ("<script", "javascript:", "onerror", "https://example.invalid")
+    )
 
 
 if __name__ == "__main__":
-    main()
+    test_document_cache()
+    test_lazy_pdf()
+    test_refresh()
+    test_session_fences()
+    test_reading_guide()
+    test_display_safety()
+    print("UI load, cache, processing state and document safety checks passed")

@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -18,7 +17,9 @@ from src.diagnostics import CHECK_ERROR, CHECK_WARNING, collect_backend_diagnost
 
 def main() -> int:
     args = parse_args()
-    report = collect_backend_diagnostics()
+    report = collect_backend_diagnostics(
+        initialize_database=not (args.read_only or args.check_files), check_files=args.check_files
+    )
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
@@ -33,6 +34,14 @@ def parse_args() -> argparse.Namespace:
         "--strict",
         action="store_true",
         help="return a non-zero exit code for warnings as well as errors",
+    )
+    parser.add_argument(
+        "--read-only", action="store_true", help="skip migrations, directory creation and write probes"
+    )
+    parser.add_argument(
+        "--check-files",
+        action="store_true",
+        help="also check original PDF digests and document assets, implies --read-only",
     )
     return parser.parse_args()
 

@@ -6,15 +6,15 @@ import ast
 import sys
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = PROJECT_ROOT / "src"
 APP_PATH = PROJECT_ROOT / "app.py"
 
 
-FORBIDDEN_SRC_IMPORT_ROOTS = {"streamlit"}
-FORBIDDEN_APPLICATION_IMPORT_ROOTS = {"app", "streamlit"}
+FORBIDDEN_SRC_IMPORT_ROOTS = {"app", "ui", "streamlit"}
+FORBIDDEN_APPLICATION_IMPORT_ROOTS = {"app", "ui", "streamlit"}
 FORBIDDEN_APP_DIRECT_IMPORTS = {
+    ("src.auth_service", "provision_local_user"),
     ("src.db", "save_qa_log"),
     ("src.db", "save_paper_and_chunks"),
     ("src.job_service", "enqueue_job"),
@@ -62,24 +62,29 @@ def check_application_layer_imports() -> list[str]:
 
 def check_app_direct_imports() -> list[str]:
     failures: list[str] = []
-    tree = parse_file(APP_PATH)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ImportFrom):
-            continue
-        module = node.module or ""
-        for alias in node.names:
-            imported = (module, alias.name)
-            if imported in FORBIDDEN_APP_DIRECT_IMPORTS:
-                failures.append(f"app.py directly imports {module}.{alias.name}")
+    for path in [APP_PATH, *python_files(PROJECT_ROOT / "ui")]:
+        tree = parse_file(path)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            module = node.module or ""
+            for alias in node.names:
+                imported = (module, alias.name)
+                if imported in FORBIDDEN_APP_DIRECT_IMPORTS:
+                    failures.append(f"{relative(path)} directly imports {module}.{alias.name}")
     return failures
 
 
 def check_app_removed_legacy_workflows() -> list[str]:
     failures: list[str] = []
-    tree = parse_file(APP_PATH)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in FORBIDDEN_APP_DEFINITIONS:
-            failures.append(f"app.py still defines legacy workflow {node.name}()")
+    for path in [APP_PATH, *python_files(PROJECT_ROOT / "ui")]:
+        tree = parse_file(path)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name in FORBIDDEN_APP_DEFINITIONS
+            ):
+                failures.append(f"{relative(path)} still defines legacy workflow {node.name}()")
     return failures
 
 
@@ -112,4 +117,3 @@ def relative(path: Path) -> str:
 
 if __name__ == "__main__":
     main()
-

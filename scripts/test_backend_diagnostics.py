@@ -8,16 +8,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.doctor_backend import exit_code_for_report
 from src import db as db_module
-from src.diagnostics import CHECK_OK, CHECK_WARNING, collect_backend_diagnostics
 from src.db import get_db_connection, init_db
-
+from src.diagnostics import CHECK_OK, CHECK_WARNING, collect_backend_diagnostics
 
 PATCHED_SETTINGS = {
     "data_dir",
@@ -80,11 +78,7 @@ def test_diagnostics_report_missing_secret_warnings() -> None:
     ):
         report = collect_backend_diagnostics()
     assert report["status"] == CHECK_WARNING
-    warning_names = {
-        str(check["name"])
-        for check in report["checks"]
-        if check["status"] == CHECK_WARNING
-    }
+    warning_names = {str(check["name"]) for check in report["checks"] if check["status"] == CHECK_WARNING}
     assert {
         "config:deepseek_api_key",
         "config:embedding_api_key",

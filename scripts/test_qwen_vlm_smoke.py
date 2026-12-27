@@ -8,7 +8,6 @@ import tempfile
 import zlib
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -43,10 +42,7 @@ def main() -> None:
 
 def build_rgb_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
     """Build a tiny RGB PNG without third-party dependencies."""
-    raw_scanlines = b"".join(
-        b"\x00" + bytes(rgb) * width
-        for _ in range(height)
-    )
+    raw_scanlines = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
     return (
         b"\x89PNG\r\n\x1a\n"
         + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))

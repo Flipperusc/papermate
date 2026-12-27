@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import os
+import sqlite3
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from config import settings
-from src.db import get_db_connection, init_db
+from src.db import init_db, read_only_db
 from src.embedding_client import OPENAI_COMPATIBLE_PROVIDERS, ZHIPU_PROVIDERS
-
+from src.library_search import index_status
 
 CHECK_OK = "ok"
 CHECK_WARNING = "warning"
@@ -30,8 +31,20 @@ REQUIRED_TABLES = {
     "literature_cards",
     "card_libraries",
     "jobs",
+    "reading_state",
+    "reading_tags",
+    "reader_preferences",
+    "worker_presence",
+    "pending_vector_deletes",
 }
 REQUIRED_COLUMNS = {
+    "users": {"session_version", "login_failures", "locked_until"},
+    "worker_presence": {"lane", "instance_id", "last_seen"},
+    "reader_preferences": {"user_id", "size", "family", "tone", "alignment"},
+    "reading_tags": {"user_id", "paper_id", "tag_key", "label", "position"},
+    "qa_logs": {"qa_log_id", "user_id", "team_id", "paper_id", "citations_json", "retrieval_json"},
+    "bad_cases": {"feedback_id", "status", "solution"},
+    "reading_state": {"user_id", "paper_id", "notes", "revision", "stage", "favorite", "pdf_bookmark"},
     "papers": {
         "paper_id",
         "owner_user_id",
@@ -40,6 +53,7 @@ REQUIRED_COLUMNS = {
         "file_sha256",
         "parse_status",
         "index_status",
+        "index_channels",
         "translation_status",
         "markdown_path",
         "translated_markdown_path",
@@ -83,6 +97,8 @@ REQUIRED_INDEXES = {
     "idx_jobs_status_created",
     "idx_jobs_type_status_next_run",
     "idx_jobs_running_lease",
+    "idx_reading_tags",
+    "idx_qa_history",
 }
 
 
@@ -100,14 +116,19 @@ class DiagnosticCheck:
         return asdict(self)
 
 
-def collect_backend_diagnostics(*, initialize_database: bool = True) -> dict[str, Any]:
+def collect_backend_diagnostics(
+    *, initialize_database: bool = True, check_files: bool = False
+) -> dict[str, Any]:
     """Collect local backend diagnostics without exposing secret values."""
     checks: list[DiagnosticCheck] = []
-    checks.extend(check_runtime_paths())
+    if initialize_database:
+        checks.extend(check_runtime_paths())
     checks.extend(check_configuration())
     checks.extend(check_retry_configuration())
     checks.extend(check_sqlite_database(initialize_database=initialize_database))
     checks.extend(check_queue_state())
+    if check_files:
+        checks.extend(check_library_files())
     return build_report(checks)
 
 
@@ -153,9 +174,9 @@ def check_directory_writable(label: str, path: Path) -> DiagnosticCheck:
     """Return whether a directory path is writable."""
     try:
         path.mkdir(parents=True, exist_ok=True)
-        test_path = path / f".papermate_write_test_{os.getpid()}"
-        test_path.write_text("ok", encoding="utf-8")
-        test_path.unlink(missing_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path, prefix=".pm-probe-") as probe:
+            probe.write(b"ok")
+            probe.flush()
     except OSError as exc:
         return DiagnosticCheck(
             name=f"runtime_path:{label}",
@@ -294,12 +315,25 @@ def check_configuration() -> list[DiagnosticCheck]:
             )
         )
 
-    if str(settings.app_env).lower() not in {"local", "development", "dev", "test"} and not settings.app_password:
+    if settings.offline:
+        checks = [
+            c
+            for c in checks
+            if c.name not in {"config:deepseek_api_key", "config:embedding_api_key", "config:vlm_api_key"}
+        ]
+        checks.append(
+            DiagnosticCheck(name="config:offline", status=CHECK_OK, message="External providers disabled")
+        )
+    if (
+        str(settings.app_env).lower() not in {"local", "development", "dev", "test"}
+        and settings.allow_registration
+        and not settings.registration_code
+    ):
         checks.append(
             DiagnosticCheck(
-                name="config:app_password",
+                name="config:registration",
                 status=CHECK_WARNING,
-                message="PAPERMATE_APP_PASSWORD is empty outside local development",
+                message="Public signup is enabled without a registration code",
                 details={"configured": False},
             )
         )
@@ -376,17 +410,17 @@ def check_sqlite_database(*, initialize_database: bool = True) -> list[Diagnosti
     try:
         if initialize_database:
             init_db()
-        with get_db_connection() as connection:
-            table_rows = connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            ).fetchall()
+        with read_only_db() as connection:
+            table_rows = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
             table_names = {str(row["name"]) for row in table_rows}
             missing_tables = sorted(REQUIRED_TABLES - table_names)
             checks.append(
                 DiagnosticCheck(
                     name="sqlite:tables",
                     status=CHECK_ERROR if missing_tables else CHECK_OK,
-                    message="required tables are present" if not missing_tables else "required tables are missing",
+                    message="required tables are present"
+                    if not missing_tables
+                    else "required tables are missing",
                     details={"missing": missing_tables, "count": len(table_names)},
                 )
             )
@@ -410,19 +444,52 @@ def check_sqlite_database(*, initialize_database: bool = True) -> list[Diagnosti
                     )
                 )
 
-            index_rows = connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index'"
-            ).fetchall()
+            index_rows = connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
             index_names = {str(row["name"]) for row in index_rows}
             missing_indexes = sorted(REQUIRED_INDEXES - index_names)
             checks.append(
                 DiagnosticCheck(
                     name="sqlite:indexes",
                     status=CHECK_ERROR if missing_indexes else CHECK_OK,
-                    message="required indexes are present" if not missing_indexes else "required indexes are missing",
+                    message="required indexes are present"
+                    if not missing_indexes
+                    else "required indexes are missing",
                     details={"missing": missing_indexes},
                 )
             )
+
+            if not missing_tables:
+                search_state = index_status(connection)
+                checks.append(
+                    DiagnosticCheck(
+                        name="sqlite:library_search",
+                        status=CHECK_OK if search_state in {"enabled", "disabled"} else CHECK_WARNING,
+                        message=f"optional library text accelerator: {search_state}",
+                        details={"state": search_state},
+                    )
+                )
+                unassigned = {
+                    name: connection.execute(f"SELECT COUNT(*) FROM {name} WHERE team_id IS NULL").fetchone()[
+                        0
+                    ]
+                    for name in (
+                        "papers",
+                        "literature_cards",
+                        "card_libraries",
+                        "qa_logs",
+                        "feedback",
+                        "bad_cases",
+                    )
+                }
+                if any(unassigned.values()):
+                    checks.append(
+                        DiagnosticCheck(
+                            name="sqlite:unassigned_records",
+                            status=CHECK_WARNING,
+                            message="Records with no team remain private. Confirm their original owner before assigning.",
+                            details=unassigned,
+                        )
+                    )
 
             foreign_keys = int(connection.execute("PRAGMA foreign_keys").fetchone()[0])
             journal_mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
@@ -430,7 +497,9 @@ def check_sqlite_database(*, initialize_database: bool = True) -> list[Diagnosti
                 DiagnosticCheck(
                     name="sqlite:pragmas",
                     status=CHECK_OK if foreign_keys == 1 else CHECK_ERROR,
-                    message="SQLite pragmas are configured" if foreign_keys == 1 else "SQLite foreign_keys pragma is disabled",
+                    message="SQLite pragmas are configured"
+                    if foreign_keys == 1
+                    else "SQLite foreign_keys pragma is disabled",
                     details={
                         "foreign_keys": bool(foreign_keys),
                         "journal_mode": journal_mode,
@@ -450,10 +519,37 @@ def check_sqlite_database(*, initialize_database: bool = True) -> list[Diagnosti
     return checks
 
 
+def check_library_files() -> list[DiagnosticCheck]:
+    """Run the optional slow, read-only content audit separately from startup checks."""
+    from src.library_audit import audit_library
+
+    try:
+        with read_only_db() as connection:
+            report = audit_library(connection)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return [
+            DiagnosticCheck(
+                "library:files",
+                CHECK_ERROR,
+                "Cannot audit the current library",
+                {"error": compact_error(exc)},
+            )
+        ]
+    failed = bool(report["issues"])
+    return [
+        DiagnosticCheck(
+            "library:files",
+            CHECK_ERROR if failed else CHECK_OK,
+            "Library file or database inconsistencies found" if failed else "Library file checks passed",
+            report,
+        )
+    ]
+
+
 def check_queue_state() -> list[DiagnosticCheck]:
     """Summarize durable queue state without requiring a user session."""
     try:
-        with get_db_connection() as connection:
+        with read_only_db() as connection:
             status_rows = connection.execute(
                 """
                 SELECT status, COUNT(*) AS count

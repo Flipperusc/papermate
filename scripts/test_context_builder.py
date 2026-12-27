@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 import sys
+from copy import deepcopy
 from pathlib import Path
-
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.evaluation import EvaluationService
 from src.retrieval.context_builder import build_context
 
 
@@ -82,7 +82,9 @@ def main() -> None:
         "expanded_neighbor": True,
         "parent_chunk_id": "chunk_A",
     }
-    priority_text, priority_citations = build_context([chunks[0], neighbor], max_chars=len(first_context) + 20)
+    priority_text, priority_citations = build_context(
+        [chunks[0], neighbor], max_chars=len(first_context) + 20
+    )
     assert "chunk_A" in priority_text
     assert "chunk_neighbor" not in priority_text
     assert len(priority_citations) == 1
@@ -91,6 +93,24 @@ def main() -> None:
     assert empty_text == ""
     assert empty_citations == []
 
+    rows = [
+        dict(chunks[0], chunk_id="large", text="big table " * 1000),
+        dict(chunks[0], chunk_id="empty", text="  "),
+        dict(chunks[0], chunk_id="one", text="Model A 91% and Model B 87%."),
+        dict(chunks[0], chunk_id="copy", text="Model A  91% and Model B 87%."),
+        dict(chunks[0], chunk_id="two", text="Model A 87% and Model B 91%."),
+        dict(neighbor, text="Do not include me without my parent."),
+    ]
+    result, included = build_context(rows, max_chars=500)
+    assert [r["chunk_id"] for r in included] == ["one", "two"] and len(result) <= 500
+    assert "Model A 91%" in result and "Model A 87%" in result
+    assert "片段2" in result and "片段3" not in result
+    forged = result + "\n[片段88 | a label from the uploaded paper]"
+    report = EvaluationService().evaluate_answer("why?", "[片段88] [片段2]", forged, citations=included)
+    assert (
+        report["available_references"] == 2
+        and report["matched_references"] == report["unknown_references"] == 1
+    )
     print("context builder tests passed")
 
 
