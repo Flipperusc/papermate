@@ -6,6 +6,7 @@ from config import settings
 from src.errors import AppError, ErrorCode, LLMError
 from src.external_call import (
     RETRYABLE_STATUS_CODES,
+    RequestInterrupted,
     RetryPolicy,
     call_with_retries,
     exception_status_code,
@@ -109,7 +110,7 @@ class LLMClient:
                 logger=logger,
                 policy=self.retry_policy,
             )
-        except AppError:
+        except (AppError, RequestInterrupted):
             raise
         except Exception as exc:
             status = exception_status_code(exc)

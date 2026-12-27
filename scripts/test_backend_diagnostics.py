@@ -7,6 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -15,7 +16,13 @@ if str(PROJECT_ROOT) not in sys.path:
 from scripts.doctor_backend import exit_code_for_report
 from src import db as db_module
 from src.db import get_db_connection, init_db
-from src.diagnostics import CHECK_OK, CHECK_WARNING, collect_backend_diagnostics
+from src.diagnostics import (
+    CHECK_OK,
+    CHECK_WARNING,
+    check_configuration,
+    collect_backend_diagnostics,
+    missing_model_packages,
+)
 
 PATCHED_SETTINGS = {
     "data_dir",
@@ -31,6 +38,7 @@ PATCHED_SETTINGS = {
     "mineru_api_token",
     "vlm_api_key",
     "pdf_parse_provider",
+    "embedding_enabled",
     "embedding_provider",
     "embedding_model",
     "embedding_dimensions",
@@ -47,7 +55,38 @@ def main() -> None:
     test_diagnostics_redact_configured_secrets_and_report_ok()
     test_diagnostics_report_missing_secret_warnings()
     test_diagnostics_warn_on_expired_running_jobs()
+    test_lightweight_install()
     print("backend diagnostics tests passed")
+
+
+def test_lightweight_install():
+    with patch("src.diagnostics.find_spec", return_value=None), patched_runtime_settings():
+        assert missing_model_packages() == ["openai", "chromadb"]
+        entry = next(item for item in check_configuration() if item.name == "config:runtime_packages")
+        assert entry.status == CHECK_WARNING and "-r requirements.txt" in entry.details["command"]
+        object.__setattr__(db_module.settings, "deepseek_api_key", "")
+        object.__setattr__(db_module.settings, "pdf_parse_provider", "pymupdf")
+        assert missing_model_packages() == ["chromadb"]
+        object.__setattr__(db_module.settings, "embedding_provider", "openai-compatible")
+        assert missing_model_packages() == ["openai", "chromadb"]
+        object.__setattr__(db_module.settings, "embedding_api_key", "")
+        assert not missing_model_packages()
+    with (
+        patched_runtime_settings(
+            embedding_enabled=False,
+            embedding_api_key="",
+            pdf_parse_provider="pymupdf",
+            embedding_provider="unused",
+            vlm_api_key="",
+        ),
+        patch("src.diagnostics.find_spec", return_value=None),
+    ):
+        assert missing_model_packages() == ["openai"]
+        checks = {item.name: item for item in check_configuration()}
+        assert "-r requirements-models.txt" in checks["config:runtime_packages"].details["command"]
+        assert checks["config:embedding_enabled"].status == "ok"
+        assert "config:embedding_api_key" not in checks and "config:vlm_api_key" not in checks
+        assert "config:embedding_provider" not in checks
 
 
 def test_diagnostics_redact_configured_secrets_and_report_ok() -> None:
@@ -57,7 +96,7 @@ def test_diagnostics_redact_configured_secrets_and_report_ok() -> None:
         "mineru_api_token": "mineru-secret-value",
         "vlm_api_key": "vlm-secret-value",
     }
-    with patched_runtime_settings(**secret_values):
+    with patched_runtime_settings(**secret_values), patch("src.diagnostics.find_spec", return_value=object()):
         report = collect_backend_diagnostics()
     payload = json.dumps(report, ensure_ascii=False)
     assert report["status"] == CHECK_OK

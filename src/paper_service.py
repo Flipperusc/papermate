@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from config import settings
-from src.db import db_session, get_paper_chunks, init_db, transaction
+from src.db import db_session, get_paper_chunks, init_db, read_snapshot, transaction
 from src.files import is_paper_id, paper_output_path, paper_upload_path
 from src.library_search import body_prefilter
 from src.logger import get_logger
@@ -31,6 +31,7 @@ def format_file_size(size_bytes: int) -> str:
     return f"{size_bytes / (1024 * 1024):.1f} MB"
 
 
+@read_snapshot()
 def list_accessible_papers(
     user_id: int,
     team_id: int,
@@ -145,8 +146,9 @@ def list_accessible_papers(
                 {count_sql}
                 {TAG_LIST_SQL},
                 r.pdf_bookmark,
+                p.library_revision,
                 r.opened_at
-            FROM papers p
+            FROM live_papers p
             LEFT JOIN reading_state r ON r.paper_id = p.paper_id AND r.user_id = ?
             LEFT JOIN users u ON u.user_id = p.owner_user_id
             LEFT JOIN teams t ON t.team_id = p.team_id
@@ -174,7 +176,7 @@ def _matching_excerpts(conn, paper_ids: list[str], needle: str) -> dict[str, dic
         slots = ",".join("?" for _ in selected)
         rows = conn.execute(
             f"""SELECT c.paper_id, c.chunk_id, c.page_num, c.text, instr(lower(c.text),lower(?)) AS position
-            FROM papers p JOIN chunks c ON c.rowid = (
+            FROM live_papers p JOIN chunks c ON c.rowid = (
                 SELECT item.rowid FROM chunks item
                 WHERE item.paper_id = p.paper_id AND instr(lower(item.text),lower(?))
                 ORDER BY item.chunk_index LIMIT 1
@@ -201,7 +203,7 @@ def paper_access_snapshot(paper_id: str, user_id: int) -> dict[str, Any] | None:
         row = conn.execute(
             """SELECT p.paper_id, p.team_id, p.project_id, p.file_name, p.page_count, p.parse_status, p.index_status, p.index_channels,
                       p.translation_status, p.markdown_path, p.translated_markdown_path
-               FROM papers p JOIN team_members m ON m.team_id = p.team_id AND m.user_id = ?
+               FROM live_papers p JOIN team_members m ON m.team_id = p.team_id AND m.user_id = ?
                WHERE p.paper_id = ? AND m.role IN ('viewer','editor','admin','owner')""",
             (user_id, paper_id),
         ).fetchone()
@@ -219,7 +221,7 @@ def get_accessible_paper(paper_id: str, user_id: int, minimum_role: str = "viewe
                 u.username AS owner_username,
                 t.name AS team_name,
                 pr.name AS project_name
-            FROM papers p
+            FROM live_papers p
             LEFT JOIN users u ON u.user_id = p.owner_user_id
             LEFT JOIN teams t ON t.team_id = p.team_id
             LEFT JOIN projects pr ON pr.project_id = p.project_id
@@ -248,6 +250,7 @@ def find_team_paper_by_hash(
     *,
     project_id: int | None = None,
     match_project: bool = False,
+    include_trash: bool = False,
 ) -> dict[str, Any] | None:
     """Return an existing team paper with the same file hash."""
     if not file_digest:
@@ -265,12 +268,13 @@ def find_team_paper_by_hash(
     with db_session() as connection:
         row = connection.execute(
             f"""
-            SELECT *
-            FROM papers
+            SELECT p.*, t.trash_id
+            FROM papers p LEFT JOIN paper_trash t USING(paper_id)
             WHERE team_id = ?
                 AND file_sha256 = ?
+                {"" if include_trash else "AND t.trash_id IS NULL"}
                 {status_clause}
-            ORDER BY
+            ORDER BY t.trash_id IS NOT NULL,
                 CASE parse_status
                     WHEN 'succeeded' THEN 1
                     WHEN 'running' THEN 2
@@ -331,9 +335,11 @@ def delete_team_papers(
     team_id: int,
     paper_ids: list[str] | tuple[str, ...],
     delete_files: bool = True,
+    *,
+    trash_receipts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Delete papers from one team after checking editor permissions."""
-    require_team_role(user_id, team_id, "editor")
+    """Admin-only permanent removal. Recheck each recycle-bin ticket under the write lock."""
+    require_team_role(user_id, team_id, "admin")
     clean_ids = [str(paper_id).strip() for paper_id in paper_ids if str(paper_id).strip()]
     if not clean_ids:
         return {"deleted": 0, "requested": 0, "missing": [], "file_errors": []}
@@ -341,17 +347,23 @@ def delete_team_papers(
     init_db()
     placeholders = ", ".join("?" for _ in clean_ids)
     with transaction() as connection:
-        require_team_role(user_id, team_id, "editor")
+        require_team_role(user_id, team_id, "admin")
         rows = connection.execute(
             f"""
-            SELECT *
-            FROM papers
+            SELECT p.*, t.trash_id
+            FROM papers p LEFT JOIN paper_trash t USING(paper_id)
             WHERE team_id = ?
-                AND paper_id IN ({placeholders})
+                AND p.paper_id IN ({placeholders})
             """,
             [int(team_id), *clean_ids],
         ).fetchall()
         papers = [dict(row) for row in rows]
+        if trash_receipts is not None:
+            current = {p["paper_id"]: p["trash_id"] for p in papers if p["trash_id"] is not None}
+            if set(clean_ids) != set(current) or current != trash_receipts:
+                raise ValueError("回收站内容已变化，请刷新后重新选择。")
+        elif any(p["trash_id"] is not None for p in papers):
+            raise ValueError("请在回收站重新确认永久删除。")
         found_ids = {str(paper["paper_id"]) for paper in papers}
         missing = [paper_id for paper_id in clean_ids if paper_id not in found_ids]
 
@@ -365,6 +377,14 @@ def delete_team_papers(
                 raise ValueError("选中的论文有正在处理的任务，请等待完成或先取消任务。")
             connection.execute(
                 f"DELETE FROM jobs WHERE paper_id IN ({found_placeholders})",
+                found_parameters,
+            )
+            # The paper FK uses SET NULL so submitted reviews can outlive
+            # the document. Do not leave private questions
+            # behind with no way for their author to find or remove them.
+            connection.execute(
+                f"""DELETE FROM qa_logs WHERE paper_id IN ({found_placeholders})
+                    AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.qa_log_id=qa_logs.qa_log_id)""",
                 found_parameters,
             )
             if delete_files and (settings.chroma_dir / "chroma.sqlite3").is_file():

@@ -9,7 +9,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from config import PROJECT_ROOT, settings
-from src.external_call import RetryPolicy, call_with_retries, release_client, safe_error_message
+from src.external_call import (
+    RequestInterrupted,
+    RetryPolicy,
+    call_with_retries,
+    release_client,
+    safe_error_message,
+)
 from src.logger import get_logger
 
 QWEN_VLM_SYSTEM_PROMPT = (
@@ -41,7 +47,10 @@ class QwenVLMClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         retry_policy: RetryPolicy | None = None,
+        *,
+        asset_root: Path | None = None,
     ) -> None:
+        self.asset_root = asset_root
         self.model = model or settings.vlm_model
         self.api_key = api_key if api_key is not None else settings.vlm_api_key
         self.base_url = base_url or settings.vlm_base_url
@@ -56,7 +65,7 @@ class QwenVLMClient:
 
     def describe(self, image: dict[str, Any]) -> str:
         """Return a structured VLM description for one image metadata record."""
-        image_url = image_url_for_qwen(image)
+        image_url = image_url_for_qwen(image, asset_root=self.asset_root)
         prompt = build_image_prompt(image)
         client = self._create_client()
 
@@ -84,6 +93,8 @@ class QwenVLMClient:
                 logger=logger,
                 policy=self.retry_policy,
             )
+        except RequestInterrupted:
+            raise
         except Exception as exc:
             logger.warning("Qwen VLM call failed. model=%s error=%s", self.model, safe_error_message(exc))
             raise VLMCallError("视觉描述生成失败。") from None
@@ -134,9 +145,23 @@ def build_image_prompt(image: dict[str, Any]) -> str:
     )
 
 
-def image_url_for_qwen(image: dict[str, Any]) -> str:
-    """Return a remote URL or local Base64 data URL accepted by OpenAI-compatible VLM APIs."""
+def image_url_for_qwen(image: dict[str, Any], *, asset_root: Path | None = None) -> str:
+    """Worker requests only use bounded, freshly decoded pictures from this parse."""
     path = str(image.get("path") or "").strip()
+    if asset_root is not None:
+        from src.document_assets import figure_preview
+        from src.files import contained_path
+
+        # Never follow a URI, UNC path, or an archive's raw source_paths.
+        if not path or not Path(path).is_absolute() or path.startswith(("\\\\", "//")):
+            raise VLMConfigError("本次解析未生成可用图片。")
+        local = contained_path(path, asset_root)
+        jpeg = figure_preview(local, max_width=2048)
+        if not jpeg:
+            raise VLMConfigError("图片无法解码或超出尺寸限制。")
+        return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+
+    # Direct operator calls (such as the opt-in smoke test) supply trusted inputs.
     if is_remote_or_data_url(path):
         return path
 

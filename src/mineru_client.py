@@ -20,6 +20,7 @@ import requests
 
 from config import settings
 from src.errors import ErrorCode, MinerUError
+from src.external_call import RequestInterrupted, before_request
 from src.files import contained_path, write_text_atomic
 from src.logger import get_logger
 
@@ -140,6 +141,7 @@ class MinerUClient:
         }
 
         try:
+            before_request()
             response = self.session.post(
                 self.url("/api/v4/file-urls/batch"),
                 headers=self.json_headers(),
@@ -164,7 +166,7 @@ class MinerUClient:
             ):
                 raise ValueError("Invalid MinerU upload response")
             return batch_id, upload_urls[0]
-        except MinerUError:
+        except (MinerUError, RequestInterrupted):
             raise
         except (KeyError, TypeError, ValueError, requests.RequestException) as exc:
             logger.error("MinerU upload URL request failed, error=%s", type(exc).__name__)
@@ -173,12 +175,13 @@ class MinerUClient:
     def upload_file(self, upload_url: str, file_path: Path) -> None:
         """Upload the PDF bytes to MinerU's temporary upload URL."""
         try:
+            before_request()
             with file_path.open("rb") as file_obj:
                 response = self.session.put(upload_url, data=file_obj, timeout=180)
             if response.status_code not in {200, 201, 204}:
                 logger.error("MinerU file upload failed, status=%s", response.status_code)
                 raise MinerUError(ErrorCode.MINERU_UPLOAD_FAILED)
-        except MinerUError:
+        except (MinerUError, RequestInterrupted):
             raise
         except (OSError, requests.RequestException) as exc:
             logger.error("MinerU file upload failed, error=%s", type(exc).__name__)
@@ -210,6 +213,7 @@ class MinerUClient:
     def get_batch_result(self, batch_id: str) -> dict[str, Any]:
         """Fetch one batch result payload from MinerU."""
         try:
+            before_request()
             response = self.session.get(
                 self.url(f"/api/v4/extract-results/batch/{batch_id}"),
                 headers=self.auth_headers(),
@@ -223,7 +227,7 @@ class MinerUClient:
             if not isinstance(data.get("data"), dict):
                 raise ValueError("Invalid MinerU batch result")
             return data
-        except MinerUError:
+        except (MinerUError, RequestInterrupted):
             raise
         except (ValueError, requests.RequestException) as exc:
             logger.error("MinerU batch result request failed, error=%s", type(exc).__name__)
@@ -301,7 +305,7 @@ class MinerUClient:
                     output_dir,
                     include_images=include_images,
                 )
-            except MinerUError:
+            except (MinerUError, RequestInterrupted):
                 if not md_url:
                     raise
                 logger.warning("MinerU ZIP unavailable. Trying the Markdown artifact.")
@@ -409,7 +413,7 @@ class MinerUClient:
                         content_list = loaded_content
 
                 return markdown, content_list, images
-        except MinerUError:
+        except (MinerUError, RequestInterrupted):
             raise
         except (OSError, ValueError, zipfile.BadZipFile, requests.RequestException) as exc:
             logger.error("MinerU result zip download failed, error=%s", type(exc).__name__)
@@ -1148,7 +1152,7 @@ class MinerUClient:
         """Download a text artifact from MinerU."""
         try:
             return self.download_bytes(url, timeout=120).decode("utf-8", errors="replace")
-        except MinerUError:
+        except (MinerUError, RequestInterrupted):
             raise
         except Exception as exc:
             logger.exception("MinerU Markdown download failed")
@@ -1167,6 +1171,8 @@ class MinerUClient:
                     or loaded_content.get("items")
                 )
             return loaded_content if isinstance(loaded_content, list) else None
+        except RequestInterrupted:
+            raise
         except Exception:
             logger.exception("MinerU content_list download failed")
             return None
@@ -1179,6 +1185,7 @@ class MinerUClient:
 
         for attempt in range(1, 4):
             try:
+                before_request()
                 response = self.session.get(
                     url,
                     headers=self.download_headers(),
@@ -1204,8 +1211,9 @@ class MinerUClient:
                     time.sleep(2 * attempt)
 
         try:
+            before_request()
             return self.download_bytes_with_curl(url, timeout)
-        except MinerUError:
+        except (MinerUError, RequestInterrupted):
             raise
         except Exception as exc:
             logger.error("MinerU artifact download failed after curl fallback, error=%s", type(exc).__name__)

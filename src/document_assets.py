@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import io
-import threading
+import time
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from src.files import paper_output_path, paper_upload_path
+from src.files import PDF_LOCK, paper_output_path, paper_upload_path
 from src.paper_service import get_accessible_paper, load_images_json, paper_to_processed_pdf
+from src.pdf_integrity import read_original, require_original
 
-_PDF_LOCK = threading.Lock()
 MAX_IMAGE_BYTES = 24 * 1024**2
 MAX_ARCHIVE_BYTES = 150 * 1024**2
 IMAGE_TYPES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
@@ -43,7 +46,7 @@ def _readable(user_id: int, paper_id: str) -> dict[str, Any]:
 
 
 def download_pdf(user_id: int, paper_id: str) -> bytes:
-    return paper_file(_readable(user_id, paper_id), "save_path").read_bytes()
+    return read_original(_readable(user_id, paper_id))
 
 
 def download_markdown(user_id: int, paper_id: str, translated: bool = False) -> bytes | str:
@@ -63,17 +66,120 @@ def download_image(user_id: int, paper_id: str, path: Path) -> bytes:
     return path.read_bytes()
 
 
-def pdf_page(paper: dict[str, Any], page: int, width: int = 1200) -> tuple[bytes, int]:
-    """Render one page only. Do not share a PyMuPDF document between threads."""
+@dataclass(frozen=True)
+class PdfMatches:
+    query: str
+    pages: tuple[int, ...]
+    through: int
+    total: int
+
+
+def _check_pdf(pdf: Any, page: int) -> None:
+    if pdf.needs_pass or pdf.page_count < 1:
+        raise ValueError("PDF 已加密或没有可预览的页面。")
+    if not 1 <= page <= pdf.page_count:
+        raise ValueError("页码超出范围。")
+
+
+@contextmanager
+def open_pdf(
+    paper: dict[str, Any], page: int = 1, *, verified_copy_limit: int | None = None
+) -> Iterator[Any]:
+    """Serialize access to MuPDF within the web process, including deferred downloads."""
     import pymupdf
 
     path = paper_file(paper, "save_path")
-    with _PDF_LOCK, pymupdf.open(path) as pdf:
-        if pdf.needs_pass or pdf.page_count < 1:
-            raise ValueError("PDF 已加密或没有可预览的页面。")
-        if not 1 <= page <= pdf.page_count:
-            raise ValueError("页码超出范围。")
+    if verified_copy_limit is None:
+        require_original(paper, cached=True)
+        with PDF_LOCK, pymupdf.open(path) as pdf:
+            _check_pdf(pdf, page)
+            yield pdf
+        return
+
+    data = read_original(paper, limit=verified_copy_limit)
+    with PDF_LOCK, pymupdf.open(stream=data, filetype="pdf") as pdf:
+        _check_pdf(pdf, page)
+        yield pdf
+
+
+def mark_phrase(source: Any, phrase: str) -> Any:
+    """Apply a green reader mark to a temporary open PDF, never the original file."""
+    quads = source.search_for(_search_term(phrase), quads=True)
+    if not quads or len(quads) > 32:
+        raise ValueError("高亮原句未找到或匹配过多，请选择更明确的短语。")
+    annot = source.add_highlight_annot(quads)
+    annot.set_colors(stroke=(0.45, 0.89, 0.73))
+    annot.update()
+    return annot
+
+
+def pdf_page_count(user_id: int, paper_id: str) -> int:
+    """Count the original pages without needing a successful parse or OCR."""
+    try:
+        with open_pdf(_readable(user_id, paper_id)) as pdf:
+            return pdf.page_count
+    except RuntimeError as exc:
+        raise ValueError("无法打开 PDF 原件，请检查文件是否完整。") from exc
+
+
+def _search_term(query: str) -> str:
+    cleaned = " ".join(query.split())
+    if not 1 <= len(cleaned) <= 120 or "\x00" in cleaned:
+        raise ValueError("请输入 1 至 120 个字符的 PDF 原文。")
+    return cleaned
+
+
+def find_pdf_pages(paper: dict[str, Any], query: str, *, start: int = 1, limit: int = 80) -> PdfMatches:
+    """Search the original text layer only. Bound each interactive turn, including on long books."""
+
+    query = _search_term(query)
+    with open_pdf(paper, start) as pdf:
+        found = []
+        stop = min(pdf.page_count, start - 1 + max(1, min(80, limit)))
+        deadline = time.monotonic() + 2.0
+        for page in range(start, stop + 1):
+            if pdf[page - 1].search_for(query):
+                found.append(page)
+            if time.monotonic() >= deadline:
+                break
+        return PdfMatches(query, tuple(found), page, pdf.page_count)
+
+
+def pdf_text(paper: dict[str, Any], page: int) -> str:
+    """Selectable text for a single original page. Never store it in the parsed paper."""
+
+    with open_pdf(paper, page) as pdf:
+        return pdf[page - 1].get_text("text", sort=True).strip()
+
+
+def pdf_page(
+    paper: dict[str, Any],
+    page: int,
+    width: int = 1200,
+    *,
+    highlight: str = "",
+    rotation: int = 0,
+    marks: tuple[str, ...] = (),
+) -> tuple[bytes, int]:
+    """Render a bounded, session-local preview. All annotations die with the in-memory document."""
+    import pymupdf
+
+    if rotation not in (0, 90, 180, 270):
+        raise ValueError("请选择 90 度的整数倍。")
+    with open_pdf(paper, page) as pdf:
         source = pdf[page - 1]
+        for phrase in dict.fromkeys(marks):
+            try:
+                mark_phrase(source, phrase)
+            except ValueError:
+                # A replaced source can still be inspected alongside its saved comment.
+                continue
+        if highlight:
+            quads = source.search_for(_search_term(highlight), quads=True)[:120]
+            if quads:
+                source.add_highlight_annot(quads)
+        if rotation:
+            source.set_rotation((source.rotation + rotation) % 360)
         longest = max(source.rect.width, source.rect.height, 1)
         scale = min(2200 / longest, max(320, min(width, 1800)) / max(1, source.rect.width))
         pixmap = source.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False, colorspace=pymupdf.csRGB)

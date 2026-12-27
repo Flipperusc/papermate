@@ -33,6 +33,7 @@ def main() -> None:
     failures.extend(check_src_has_no_streamlit_imports())
     failures.extend(check_application_layer_imports())
     failures.extend(check_app_direct_imports())
+    failures.extend(check_script_boundary())
     failures.extend(check_app_removed_legacy_workflows())
     if failures:
         for failure in failures:
@@ -72,6 +73,26 @@ def check_app_direct_imports() -> list[str]:
                 imported = (module, alias.name)
                 if imported in FORBIDDEN_APP_DIRECT_IMPORTS:
                     failures.append(f"{relative(path)} directly imports {module}.{alias.name}")
+    return failures
+
+
+def check_script_boundary() -> list[str]:
+    """Only the reviewed, static accessibility asset may enable JS on an HTML element."""
+    failures = []
+    for path in [APP_PATH, *python_files(PROJECT_ROOT / "ui")]:
+        for node in ast.walk(parse_file(path)):
+            if not isinstance(node, ast.Call):
+                continue
+            if not any(k.arg == "unsafe_allow_javascript" for k in node.keywords):
+                continue
+            if (
+                path != APP_PATH
+                or ast.unparse(node.func) != "st.html"
+                or [ast.unparse(arg) for arg in node.args] != ["STYLE_PATH.with_name('accessibility.html')"]
+            ):
+                failures.append(
+                    f"{relative(path)}:{node.lineno} allows scripting outside the static UI asset"
+                )
     return failures
 
 

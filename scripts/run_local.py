@@ -118,6 +118,7 @@ def local_app(
     output: IO | None = None,
     poll_interval: float = 1.0,
     reload: bool = False,
+    runtime_python: str = sys.executable,
 ) -> Iterator[LocalApp]:
     port = free_port(port)
     processes = []
@@ -127,7 +128,7 @@ def local_app(
     def start(*args: str, worker: bool = False) -> subprocess.Popen:
         process_env = dict(env, PAPERMATE_WORKER_INSTANCE=instance_id) if worker else env
         proc = subprocess.Popen(
-            [sys.executable, "-u", *args],
+            [runtime_python, "-u", *args],
             cwd=ROOT,
             stdout=output,
             stderr=subprocess.STDOUT,

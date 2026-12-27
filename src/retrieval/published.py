@@ -23,7 +23,8 @@ def index_channels(paper_id: str) -> frozenset[str]:
     init_db()
     with db_session() as conn:
         row = conn.execute(
-            "SELECT parse_status, index_status, index_channels FROM papers WHERE paper_id = ?", (paper_id,)
+            "SELECT parse_status, index_status, index_channels FROM live_papers WHERE paper_id = ?",
+            (paper_id,),
         ).fetchone()
     return published_channels(dict(row)) if row else frozenset()
 

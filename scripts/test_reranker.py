@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -61,6 +63,25 @@ def main() -> None:
     assert fallback_results
     assert all(item["rerank_source"] == "local" for item in fallback_results)
 
+    high = {"chunk_id": "chunk_high", "relevance_score": 4}
+    low = {"chunk_id": "chunk_low", "relevance_score": 2}
+    for rows in (
+        [low],
+        [low, high, low],
+        [dict(low, chunk_id="other"), high],
+        [dict(low, relevance_score=-1), high],
+        [low, dict(high, relevance_score=True)],
+        [low, dict(high, relevance_score=float("nan"))],
+    ):
+        client = Mock()
+        client.generate.return_value = json.dumps(rows)
+        ordered = LLMReranker(llm_client=client, batch_size=2).rerank(query_plan, candidates)
+        assert all(row["rerank_source"] == "local" for row in ordered)
+    client = Mock()
+    client.generate.return_value = json.dumps([low, high])
+    expanded = [candidates[0], dict(candidates[1], text="Other text. " * 500 + candidates[1]["text"])]
+    LLMReranker(llm_client=client, batch_size=2).rerank(query_plan, expanded)
+    assert "CIFAR-10" in client.generate.call_args.args[0]
     local_results = LocalReranker().rerank(query_plan, candidates)
     assert local_results
     assert "exact_overlap" in local_results[0]

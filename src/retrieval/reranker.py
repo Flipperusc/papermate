@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
+from src.external_call import RequestInterrupted, safe_error_message
 from src.llm_client import DEEPSEEK_CALL_FAILED_MESSAGE, LLMClient
 from src.logger import get_logger
+from src.retrieval.passages import PassageFocus
 from src.retrieval.query_planner import QueryPlan
 from src.retrieval.tokenizer import tokenize_text
 
@@ -90,8 +93,10 @@ class LLMReranker:
             llm_scores = self._score_with_llm(query_plan, pool)
             if not llm_scores:
                 raise ValueError("LLM reranker returned no scores")
+        except RequestInterrupted:
+            raise
         except Exception as exc:
-            logger.warning("LLM rerank failed; using local fallback. error=%s", exc)
+            logger.warning("LLM rerank failed; using local fallback. error=%s", safe_error_message(exc))
             return self.fallback.rerank(query_plan, pool, top_k=len(pool))
 
         rrf_norms = _normalize_rrf_scores(pool)
@@ -138,14 +143,25 @@ class LLMReranker:
             response = self.llm_client.generate(prompt, temperature=0.0, max_tokens=900)
             if response == DEEPSEEK_CALL_FAILED_MESSAGE:
                 raise RuntimeError("DeepSeek call failed")
+            expected = {str(item.get("chunk_id") or "") for item in batch}
             for item in parse_rerank_response(response):
                 chunk_id = str(item.get("chunk_id") or "").strip()
-                if not chunk_id:
-                    continue
+                rating = item.get("relevance_score")
+                if (
+                    not chunk_id
+                    or chunk_id not in expected
+                    or chunk_id in scores
+                    or type(rating) not in (float, int)
+                    or not 0 <= rating <= 4
+                    or not math.isfinite(rating)
+                ):
+                    raise ValueError("Rerank score is invalid or not tied to this batch")
                 scores[chunk_id] = {
-                    "relevance_score": _clamp_float(item.get("relevance_score"), 0.0, 4.0),
+                    "relevance_score": float(rating),
                     "reason": str(item.get("reason") or ""),
                 }
+            if not expected.issubset(scores):
+                raise ValueError("Incomplete batch of scores")
         return scores
 
 
@@ -233,15 +249,22 @@ def _normalize_rrf_scores(candidates: list[dict[str, Any]]) -> dict[str, float]:
 
 def _build_rerank_prompt(query_plan: QueryPlan, candidates: list[dict[str, Any]]) -> str:
     candidate_blocks: list[str] = []
+    focus = PassageFocus(query_plan.original_query)
     for candidate in candidates:
         text = str(candidate.get("text") or "")
+        passage = focus.select(text, candidate.get("chunk_type", "text"), 900)
+        excerpt = (
+            passage.text
+            if passage
+            else (text[:900] if candidate.get("chunk_type") != "table" else text.split("\n", 1)[0][:900])
+        )
         candidate_blocks.append(
             "\n".join(
                 [
                     f"chunk_id: {candidate.get('chunk_id')}",
                     f"section: {candidate.get('section_title', '')}",
                     f"page: {candidate.get('page_num', '')}",
-                    f"text: {text[:900]}",
+                    f"text: {excerpt}",
                 ]
             )
         )

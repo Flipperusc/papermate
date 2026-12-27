@@ -19,17 +19,20 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from config import settings
 from src.card_pipeline import generate_literature_card
-from src.chunker import chunk_pages
+from src.chunker import ChunkingReport, chunk_pages
 from src.db import (
     db_session,
     get_db_connection,
     get_paper_chunks,
     init_db,
+    read_snapshot,
     save_paper_and_chunks,
     transaction,
 )
 from src.errors import AppError, ErrorCode
-from src.files import StagedFile, paper_output_path, paper_upload_path
+from src.external_call import RequestInterrupted, guard_requests
+from src.files import StagedFile, paper_output_path
+from src.job_profiles import matches_profile
 from src.job_service import (
     DEFAULT_JOB_LEASE_SECONDS,
     LeaseLostError,
@@ -49,11 +52,14 @@ from src.literature_card_service import save_literature_card
 from src.logger import get_logger
 from src.markdown_translator import translate_markdown_to_chinese
 from src.paper_service import update_paper_status
+from src.pdf_integrity import parse_source
 from src.pdf_parser import parse_pdf
 from src.retrieval.bm25_store import BM25Store
 from src.team_service import require_team_role
 from src.vector_cleanup import clean_deleted_vectors
+from src.vector_snapshots import publish_snapshot, start_snapshot
 from src.vector_store import VectorStore
+from src.vlm_client import QwenVLMClient
 
 logger = get_logger(__name__)
 
@@ -64,6 +70,11 @@ WORKER_INSTANCE = os.environ.get("PAPERMATE_WORKER_INSTANCE") or uuid4().hex
 def run_job(job: dict[str, Any]) -> dict[str, Any]:
     """Run one claimed job and return its result payload."""
     _validate_attempt(job)
+    with guard_requests(lambda: _validate_attempt(job)):
+        return _dispatch_job(job)
+
+
+def _dispatch_job(job: dict[str, Any]) -> dict[str, Any]:
     job_type = str(job["job_type"])
     if job_type == "parse":
         return run_parse_job(job)
@@ -78,8 +89,11 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"Unsupported job type: {job_type}")
 
 
+@read_snapshot()
 def _validate_attempt(job: dict[str, Any]) -> None:
     require_active_job(job)
+    if not matches_profile(job["job_type"], job["processing_profile"]):
+        raise LeaseLostError("处理配置已变化。")
     _check_job_scope(job)
 
 
@@ -89,8 +103,12 @@ def _check_job_scope(job: dict[str, Any]) -> None:
         raise PermissionError("任务所属的用户或团队已不存在。")
     require_team_role(job["user_id"], job["team_id"], "editor")
     if job.get("paper_id"):
-        paper = load_paper(job["paper_id"])
-        if not paper or (paper["team_id"], paper["project_id"]) != (job["team_id"], job["project_id"]):
+        with db_session() as conn:
+            paper = conn.execute(
+                "SELECT 1 FROM live_papers WHERE paper_id=? AND team_id=? AND project_id IS ?",
+                (job["paper_id"], job["team_id"], job["project_id"]),
+            ).fetchone()
+        if not paper:
             raise PermissionError("任务已不属于当前项目。")
     elif job["job_type"] != "eval":
         raise ValueError("任务缺少论文记录。")
@@ -106,7 +124,7 @@ def evaluate_library(job: dict[str, Any]) -> dict[str, Any]:
                COUNT(CASE WHEN index_status IN ('succeeded','partial') THEN 1 END) AS searchable,
                COUNT(CASE WHEN parse_status = 'succeeded' AND NOT EXISTS
                    (SELECT 1 FROM chunks c WHERE c.paper_id = p.paper_id) THEN 1 END) AS missing_chunks
-               FROM papers p WHERE team_id = ? AND (? IS NULL OR project_id = ?)""",
+               FROM live_papers p WHERE team_id = ? AND (? IS NULL OR project_id = ?)""",
                 (job["team_id"], job["project_id"], job["project_id"]),
             ).fetchone()
         )
@@ -128,19 +146,23 @@ def run_parse_job(job: dict[str, Any]) -> dict[str, Any]:
     # Each attempt gets a private output directory. Only the winning lease
     # publishes a path, so a failed reparse leaves the old document intact.
     output = paper_output_path(root / paper_id / f"run-{job['job_id']}-{uuid4().hex[:12]}", paper_id)
-    parsed_pdf = parse_pdf(
-        paper_upload_path(paper["save_path"], paper_id),
-        paper_id,
-        include_images=include_images,
-        output_dir=output,
-    )
-    require_active_job(job)
+    with parse_source(paper) as verified:
+        parsed_pdf = parse_pdf(verified, paper_id, include_images=include_images, output_dir=output)
+    _validate_attempt(job)
+    report = ChunkingReport()
     chunks = chunk_pages(
         paper_id,
         parsed_pdf["pages"],
         chunk_size=settings.rag_chunk_size,
         overlap=settings.rag_chunk_overlap,
         elements=parsed_pdf.get("elements"),
+        report=report,
+        vlm_client=QwenVLMClient(timeout=settings.vlm_parse_timeout, asset_root=output)
+        if include_images
+        and settings.vlm_enabled
+        and settings.vlm_api_key
+        and settings.pdf_parse_provider == "mineru"
+        else None,
         include_images=include_images,
     )
     total_chars = len("\n\n".join(page["text"] for page in parsed_pdf["pages"]))
@@ -176,6 +198,7 @@ def run_parse_job(job: dict[str, Any]) -> dict[str, Any]:
         "markdown_path": parsed_pdf.get("markdown_path"),
         "include_images": include_images,
         "image_count": len(images),
+        "warnings": report.warnings(),
     }
     return result
 
@@ -212,6 +235,8 @@ def publish_result(job: dict[str, Any], result: dict[str, Any]) -> None:
             )
         if job["job_type"] == "translate":
             update_paper_status(job["paper_id"], translated_markdown_path=result["translated_markdown_path"])
+        if result.get("_vector_snapshot"):
+            publish_snapshot(job, result.pop("_vector_snapshot"))
         if not complete_job(job["job_id"], result, worker_id=job["worker_id"]):
             raise LeaseLostError("任务结果已过期。")
         # Only a rename remains under the SQLite lock. A canceled or outdated
@@ -246,8 +271,12 @@ def run_index_job(job: dict[str, Any]) -> dict[str, Any]:
     errors = []
     if settings.embedding_api_key:
         try:
-            vector_count = VectorStore().add_chunks(chunks, before_write=lambda: _validate_attempt(job))
-        except LeaseLostError:
+            store = VectorStore()
+            snapshot = start_snapshot(job, store.collection_name)
+            vector_count = store.add_chunks(
+                chunks, snapshot=snapshot, before_write=lambda: _validate_attempt(job)
+            )
+        except (LeaseLostError, RequestInterrupted, PermissionError):
             raise
         except Exception:
             logger.exception("Vector indexing failed for job %s", job["job_id"])
@@ -264,6 +293,7 @@ def run_index_job(job: dict[str, Any]) -> dict[str, Any]:
     return {
         "paper_id": paper_id,
         "index_status": status,
+        **({"_vector_snapshot": snapshot} if vector_count else {}),
         "vector_count": vector_count,
         "vector_enabled": bool(settings.embedding_api_key),
         "bm25_count": bm25_result.get("chunk_count") if bm25_result else None,
@@ -318,7 +348,7 @@ def load_paper(paper_id: str) -> dict[str, Any] | None:
     """Load one paper by id without permission filtering for worker use."""
     init_db()
     with db_session() as connection:
-        row = connection.execute("SELECT * FROM papers WHERE paper_id = ?", (paper_id,)).fetchone()
+        row = connection.execute("SELECT * FROM live_papers WHERE paper_id = ?", (paper_id,)).fetchone()
     return dict(row) if row else None
 
 
@@ -416,7 +446,6 @@ def _consume_jobs(
     lease_seconds: int,
     shutdown: threading.Event,
 ) -> int:
-    worker_id = build_worker_id(job_types)
     if recover_running:
         report_recovered_jobs(requeue_running_jobs(job_types=job_types))
     completed = 0
@@ -431,6 +460,7 @@ def _consume_jobs(
             next_presence = time.monotonic() + 15
         if shutdown.is_set():
             break
+        worker_id = build_worker_id(job_types)
         job = claim_next_job_for_worker(
             job_types=job_types,
             worker_id=worker_id,
@@ -473,6 +503,8 @@ def classify_failure(exc: Exception) -> tuple[str, str, bool]:
             ErrorCode.DEEPSEEK_API_KEY_MISSING,
             ErrorCode.EMBEDDING_API_KEY_MISSING,
             ErrorCode.PDF_NO_TEXT,
+            ErrorCode.MARKDOWN_EMPTY,
+            ErrorCode.ENCRYPTED_PDF,
             ErrorCode.CHUNK_EMPTY,
         }
         return exc.code.value, exc.user_message, exc.recoverable and exc.code not in permanent

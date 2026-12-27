@@ -112,11 +112,7 @@ def body_prefilter(db: sqlite3.Connection, needle: str) -> tuple[str, str, list[
     """Return a CTE and candidate predicate. The caller always checks the exact text in scope."""
     if len(needle) < 3 or "\x00" in needle or index_status(db) != "enabled":
         return "", "", []
-    # One quoted three-character token per sample works with detail=none.
-    # Never interpret user quotes, wildcard characters or FTS operators.
-    last = len(needle) - 3
-    grams = dict.fromkeys(needle[i : i + 3] for i in (0, last // 2, last))
-    match = " AND ".join('"' + gram.replace('"', '""') + '"' for gram in grams)
+    match = trigram_clause(needle)
     cte = f"""WITH candidates AS (
         SELECT rowid AS ref FROM pm_text_v1 WHERE pm_text_v1 MATCH ? LIMIT {CANDIDATE_LIMIT + 1}
     )"""
@@ -125,3 +121,12 @@ def body_prefilter(db: sqlite3.Connection, needle: str) -> tuple[str, str, list[
         OR p.paper_id IN (SELECT r.paper_id FROM candidates JOIN pm_text_refs r USING(ref))
     ) AND """
     return cte, condition, [match]
+
+
+def trigram_clause(needle: str) -> str:
+    """Build a candidate filter for a literal of at least three characters."""
+    # One quoted three-character token per sample works with detail=none.
+    # Never interpret user quotes, wildcard characters or FTS operators.
+    last = len(needle) - 3
+    grams = dict.fromkeys(needle[i : i + 3] for i in (0, last // 2, last))
+    return " AND ".join('"' + gram.replace('"', '""') + '"' for gram in grams)

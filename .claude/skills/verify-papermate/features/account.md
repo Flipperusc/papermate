@@ -29,3 +29,7 @@ The login form replaces the workspace. Logging in with the new password brings b
 ## Gotchas
 
 Closed production registration is covered by `scripts/test_runtime_configuration.py`. The browser test deliberately uses an isolated local registration policy.
+
+## Sign out on all devices
+
+Run `python scripts/verify_notes_ui.py --browser msedge --no-screenshots` for the same account in two windows. Cancel 退出所有设备 once, then confirm it. A subsequent draft edit in the other window must return to the sign-in page. Both earlier drafts must remain unchanged, and the account must be able to sign in with the same password.

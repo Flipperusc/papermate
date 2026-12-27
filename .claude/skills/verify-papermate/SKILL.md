@@ -40,3 +40,5 @@ An optional companion run uses a loopback model fixture. Follow [model and feedb
 ## Helpers
 
 No executable is stored inside this skill. Use the repository scripts directly. `python scripts/verify_ui.py --browser msedge --preview --no-screenshots --output .verify/preview-ui` checks the disposable preview, bundled sample, source jump and duplicate reuse. `python scripts/verify_ui.py --help` describes browser options and `--no-screenshots` for a quick functional run. That option skips responsive image evidence, so omit it for visual or final verification. `python scripts/benchmark_retrieval.py --output .verify/retrieval.json` measures a fixed synthetic keyword corpus without accessing user papers.
+
+The [review walkthrough](features/review.md) verifies multi-paper search, source numbering, printable evidence, and annotated PDF downloads with the isolated loopback fixture.

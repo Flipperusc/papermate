@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from config import settings
 from src.errors import AppError, ErrorCode
+from src.external_call import RequestInterrupted
 from src.files import StagedFile, write_text_atomic
 from src.llm_client import DEEPSEEK_CALL_FAILED_MESSAGE, LLMClient
 from src.logger import get_logger
@@ -69,7 +70,7 @@ def translate_markdown_to_chinese(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     markdown = input_path.read_text(encoding="utf-8")
     if not markdown.strip():
-        raise AppError(ErrorCode.PDF_NO_TEXT, recoverable=False)
+        raise AppError(ErrorCode.MARKDOWN_EMPTY, recoverable=False)
     compact_markdown, document_protected = protect_document_fragments(markdown)
     chunks = split_markdown(compact_markdown, max(800, int(chunk_size or settings.translation_chunk_size)))
     cache_dir = Path(f"{output_path}.cache")
@@ -405,7 +406,7 @@ def translate_chunk_with_retry(
             ):
                 raise ValueError("译文丢失了受保护的内容。")
             return restore_markdown_fragments(translated, protected)
-        except AppError:
+        except (AppError, RequestInterrupted):
             raise
         except Exception as exc:
             last_error = exc

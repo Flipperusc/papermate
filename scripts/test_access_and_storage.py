@@ -37,8 +37,10 @@ from src.document_assets import (
     download_image,
     download_markdown,
     download_pdf,
+    find_pdf_pages,
     paper_file,
     pdf_page,
+    pdf_text,
 )
 from src.embedding_client import redact_url
 from src.files import atomic_writer, paper_output_path, paper_upload_path
@@ -97,6 +99,38 @@ def accounts() -> int:
     assert redact_secrets(url) == "https://[REDACTED]@local.invalid/path?[REDACTED]"
     assert changed not in redact_secrets(f"HTTPS://local.invalid/#s={changed}")
     return owner
+
+
+def session_controls(owner: int, editor: int, team: int) -> None:
+    before = auth.get_user_by_id(owner)["session_version"]
+    code = secrets.token_urlsafe(16)
+    fn = feedback.verify_review_password
+    args = (owner, team, before)
+    with patch.object(feedback, "settings", admin_password=""):
+        rejects(PermissionError, fn, *args, "")
+    with patch.object(feedback, "settings", admin_password=code):
+        rejects(PermissionError, fn, editor, team, auth.get_user_by_id(editor)["session_version"], code)
+        assert not fn(*args, "incorrect")
+        assert fn(*args, code)
+        with ThreadPoolExecutor(4) as pool:
+            outcomes = list(pool.map(lambda _: fn(*args, "incorrect"), range(4)))
+        assert outcomes == [False] * 4
+        rejects(PermissionError, fn, *args, "incorrect")
+        rejects(PermissionError, fn, *args, code)
+        with get_db_connection() as conn:
+            user = conn.execute(
+                "SELECT locked_until,review_locked_until FROM users WHERE user_id=?", (owner,)
+            ).fetchone()
+            assert not user["locked_until"] and user["review_locked_until"]
+            conn.execute(
+                "UPDATE users SET review_locked_until=datetime('now','-1 second') WHERE user_id=?", (owner,)
+            )
+        assert fn(*args, code)
+        auth.revoke_sessions(owner, session_version=before)
+        rejects(PermissionError, auth.revoke_sessions, owner, session_version=before)
+        rejects(PermissionError, fn, *args, code)
+        assert fn(owner, team, before + 1, code)
+        assert auth.get_user_by_id(owner)["session_version"] == before + 1
 
 
 def notebook(paper_id: str, owner: int, editor: int, team: int) -> None:
@@ -333,7 +367,24 @@ def storage(paper: dict) -> None:
     source, text = Path(paper["save_path"]), Path(paper["markdown_path"])
     assert source.is_file() and text.is_file()
     assert "## 3 Results" in text.read_text(encoding="utf-8")
-    assert pdf_page(paper, 2)[1] == 2
+    original = source.read_bytes()
+    preview, count = pdf_page(paper, 2)
+    assert count == 2 and pdf_page(paper, 2, highlight="Marigold")[0] != preview
+    assert pdf_page(paper, 2, highlight="nonexistentword")[0] == preview
+    rotated = pdf_page(paper, 2, rotation=90)[0]
+    assert int.from_bytes(rotated[16:20], "big") > int.from_bytes(rotated[20:24], "big")
+    assert int.from_bytes(preview[16:20], "big") < int.from_bytes(preview[20:24], "big")
+    assert source.read_bytes() == original and "Marigold" in pdf_text(paper, 2)
+    first = find_pdf_pages(paper, "  marigold  ", limit=1)
+    assert not first.pages and first.through == 1 and first.total == 2
+    second = find_pdf_pages(paper, first.query, start=2)
+    assert second.pages == (2,) and second.through == 2
+    assert find_pdf_pages(paper, "the").pages == (1, 2)
+    rejects(ValueError, find_pdf_pages, paper, " ")
+    rejects(ValueError, find_pdf_pages, paper, "z" * 121)
+    rejects(ValueError, find_pdf_pages, paper, "the", start=3)
+    rejects(ValueError, pdf_page, paper, 2, rotation=40)
+    rejects(ValueError, pdf_text, paper, 0)
     rejects(ValueError, pdf_page, paper, 3)
     rejects(ValueError, paper_upload_path, source, "different")
     rejects(ValueError, paper_output_path, text, "different")
@@ -386,11 +437,18 @@ def main() -> None:
     editor = auth.create_user("Bob", secrets.token_urlsafe(15))["user_id"]
     outsider = auth.create_user("Charlie", secrets.token_urlsafe(15))["user_id"]
     teams.add_team_member_by_username(owner, team, "Bob", "editor")
+    session_controls(owner, editor, team)
     document = sample_pdf()
     result = save_uploaded_pdf_to_library(
         file_name="Test.pdf", file_bytes=document, user_id=owner, team_id=team, project_id=project
     )
     pid = result["paper"]["paper_id"]
+    assert not paper_access_snapshot(pid, owner)["page_count"]
+    rejects(PermissionError, reading.set_pdf_bookmark, outsider, pid, 1)
+    rejects(ValueError, reading.set_pdf_bookmark, owner, pid, 3)
+    reading.set_pdf_bookmark(owner, pid, 2)
+    assert reading.reading_state(owner, pid)["pdf_bookmark"] == 2
+    reading.set_pdf_bookmark(owner, pid, None)
     assert worker.run_worker(once=True) == 1
     assert worker.run_worker(once=True) == 1
     paper = get_accessible_paper(pid, owner)

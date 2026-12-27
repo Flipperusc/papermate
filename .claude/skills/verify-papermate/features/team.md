@@ -18,7 +18,7 @@ Preconditions: the owner saved a card and Iris has registered in a second browse
 
 `self.btn(f"导出筛选结果 · {kind}").click()`
 
-Before adding a teammate, choose each bibliography format. Check its filename extension, format header, title, author and year against the manually saved card.
+Before adding a teammate, edit the publication details, save a journal and a DOI resolver URL, and filter by part of the DOI. Check the resulting title, author, year and filename extension in each bibliography format. Expect the normalized DOI and venue in BibTeX, RIS and extended CSV. The original CSV retains seven columns.
 
 **Join the team**
 

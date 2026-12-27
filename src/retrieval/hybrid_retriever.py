@@ -8,6 +8,7 @@ from typing import Any
 
 from config import settings
 from src.errors import AppError, ErrorCode
+from src.external_call import RequestInterrupted, safe_error_message
 from src.logger import get_logger
 from src.retrieval.bm25_store import BM25Store
 from src.retrieval.constants import RETRIEVAL_INDEX_VERSION
@@ -161,11 +162,13 @@ class HybridRetriever:
     def _safe_vector_search(self, paper_id: str, query: str) -> tuple[list[dict], Exception | None]:
         try:
             return self.vector_retriever.search(paper_id, query, self.vector_top_k), None
+        except RequestInterrupted:
+            raise
         except Exception as exc:
             logger.warning(
                 "Vector search failed; hybrid retrieval may fallback. paper_id=%s error=%s",
                 paper_id,
-                exc,
+                safe_error_message(exc),
             )
             return [], exc
 
@@ -181,14 +184,14 @@ class HybridRetriever:
                 logger.warning(
                     "BM25 search failed; hybrid retrieval may fallback. paper_id=%s error=%s",
                     paper_id,
-                    exc,
+                    safe_error_message(exc),
                 )
             return [], exc
         except Exception as exc:
             logger.warning(
                 "BM25 search failed; hybrid retrieval may fallback. paper_id=%s error=%s",
                 paper_id,
-                exc,
+                safe_error_message(exc),
             )
             return [], exc
 

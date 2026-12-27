@@ -26,6 +26,8 @@ htmlcov/
 .venv/
 .venv[0-9]*/
 .verify/
+offline-wheels/
+PaperMate-Wheels.sha256
 venv/
 env/
 

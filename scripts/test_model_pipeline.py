@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import io
 import json
-import logging
 import secrets
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -14,7 +14,18 @@ from unittest.mock import MagicMock, patch
 from test_support import sample_pdf, use_test_runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-runtime = use_test_runtime()
+if __name__ == "__main__":
+    # The native Chroma runtime can hold Windows file handles until interpreter exit.
+    # Own the temporary tree in the parent and clean it only after the child exits.
+    with use_test_runtime() as folder:
+        result = subprocess.run(
+            [sys.executable, "-c", "from test_model_pipeline import main; main()", folder],
+            cwd=Path(__file__).resolve().parent,
+            timeout=150,
+            check=False,
+        )
+    assert not Path(folder).exists()
+    raise SystemExit(result.returncode)
 
 import httpx
 import requests
@@ -39,7 +50,8 @@ from src.retrieval.hybrid_retriever import HybridRetriever
 from src.retrieval.published import checked_hits
 from src.team_service import ensure_user_workspace
 from src.vector_cleanup import clean_deleted_vectors
-from src.vector_store import VectorStore, local_chroma
+from src.vector_snapshots import published_snapshot
+from src.vector_store import VectorStore, _legacy_name, local_chroma
 
 
 class ModelTransport:
@@ -99,13 +111,13 @@ def must_fail(fn, *args, **kwargs):
     raise AssertionError(f"{fn.__name__} silently accepted bad data")
 
 
-def check_mineru_format() -> None:
+def check_mineru_format(root: Path) -> None:
     """Use a local in-memory response archive. No token or actual service call."""
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as z:
         z.writestr("result/full.md", "## Method\n\nText")
         z.writestr("result/content_list.json", json.dumps([{"type": "text", "text": "Text", "page_idx": 0}]))
-    pdf = Path(runtime.name) / "source.pdf"
+    pdf = root / "source.pdf"
     pdf.write_bytes(sample_pdf())
     session = MagicMock(spec=requests.Session)
     upload_url = "https://upload.invalid/file"
@@ -161,6 +173,14 @@ def provider_roundtrip(transport: ModelTransport) -> None:
     paper = get_accessible_paper(pid, uid)
     assert paper["index_channels"] == "bm25,vector", get_job(result["index_job_id"])["result"]
     assert transport.embeddings > 0
+    # No question should be sent to a replacement model for an incompatible
+    # snapshot. Model names can differ after the collection prefix limit.
+    wrong = VectorStore(EmbeddingClient(model="new-model-" + "x" * 80))
+    another = VectorStore(EmbeddingClient(model="new-model-" + "x" * 80 + "-2"))
+    assert wrong.collection_name != another.collection_name and len(wrong.collection_name) <= 63
+    before = transport.embeddings
+    must_fail(wrong.search, pid, "wrong model", published=True)
+    assert transport.embeddings == before
     answered = study_workflow.answer_paper_question(pid, "Marigold recall?", user_id=uid)
     assert answered["retrieval_details"]["strategy"] == "hybrid_rrf"
     assert answered["retrieval_details"]["citation_check"]["matched_references"] == 1
@@ -229,6 +249,34 @@ def provider_roundtrip(transport: ModelTransport) -> None:
     assert get_job(card_job)["status"] == "succeeded"
     assert list_literature_cards(viewer_id=uid, team_id=team)[0]["title"] == "Local study"
 
+    # Cancel between completing the Chroma write and committing the job.
+    # Neither a concurrent reader nor the deferred cleanup may see a partial build.
+    original_snapshot = published_snapshot(pid)
+    assert original_snapshot != pid
+    staged = []
+
+    def cancel_index(job, result):
+        staged.append(result["_vector_snapshot"])
+        assert original_snapshot != staged[0] and published_snapshot(pid) == original_snapshot
+        assert clean_deleted_vectors() == 0
+        with local_chroma() as client:
+            collection = client.get_collection(VectorStore().collection_name)
+            for key in [original_snapshot, staged[0]]:
+                assert len(collection.get(where={"paper_id": key}, include=[])["ids"]) == len(chunks)
+        assert cancel_job(uid, job["job_id"])
+        publish(job, result)
+
+    canceled = paper_workflow.queue_index_build_for_paper(pid, user_id=uid)["job_id"]
+    with patch.object(worker, "publish_result", side_effect=cancel_index):
+        assert worker.run_worker(once=True, job_types=("index",)) == 1
+    assert get_job(canceled)["status"] == "canceled" and published_snapshot(pid) == original_snapshot
+    assert clean_deleted_vectors() == 1
+    with local_chroma() as client:
+        collection = client.get_collection(VectorStore().collection_name)
+        assert not collection.get(where={"paper_id": staged[0]}, include=[])["ids"]
+        assert collection.count() == len(chunks)
+    assert HybridRetriever().retrieve(pid, "Marigold")["strategy"] == "hybrid_rrf"
+
     # An index rebuild that loses one provider must not fall back to an old copy of that provider.
     with (
         patch.object(VectorStore, "add_chunks", side_effect=RuntimeError("simulated service failure")),
@@ -249,7 +297,14 @@ def provider_roundtrip(transport: ModelTransport) -> None:
         assert worker.run_worker(once=True, job_types=("index",)) == 1
         logged.assert_called_once()
     assert get_accessible_paper(pid, uid)["index_channels"] == "vector"
-    must_fail(search_evidence, uid, pid, "Marigold")
+    assert published_snapshot(pid) not in {original_snapshot, staged[0], pid}
+    assert clean_deleted_vectors() == 1
+    with local_chroma() as client:
+        collection = client.get_collection(VectorStore().collection_name)
+        assert not collection.get(where={"paper_id": original_snapshot}, include=[])["ids"]
+    with patch("src.reading_service.BM25Store.search", side_effect=AssertionError("Unpublished index")):
+        local = search_evidence(uid, pid, "Marigold")
+        assert local[0]["retrieval_source"] == "literal" and local[0]["page_num"] == 2
     assert HybridRetriever().retrieve(pid, "Marigold")["strategy"] == "vector_fallback"
 
     store = VectorStore()
@@ -259,6 +314,12 @@ def provider_roundtrip(transport: ModelTransport) -> None:
         client.get_or_create_collection(name="unrelated").upsert(
             ids=["untouched"], embeddings=[[1.0, 0.0]], metadatas=[{"paper_id": pid}]
         )
+    # Simulate an upgraded installation with a pre-snapshot collection.
+    legacy = VectorStore(collection_name=_legacy_name(store.embedding_client))
+    assert legacy.collection_name != store.collection_name
+    assert legacy.add_chunks([{**chunks[0], "paper_id": "legacy-paper"}]) == 1
+    matches = store.search("legacy-paper", "Marigold", published=True)
+    assert len(matches) == 1 and matches[0]["paper_id"] == "legacy-paper"
     assert delete_team_papers(uid, team, [pid])["deleted"] == 1
     with get_db_connection() as conn:
         assert conn.execute("SELECT count(*) FROM pending_vector_deletes").fetchone()[0] == 1
@@ -266,11 +327,14 @@ def provider_roundtrip(transport: ModelTransport) -> None:
     with local_chroma() as client:
         assert client.get_collection(store.collection_name).count() == 0
         assert client.get_collection("unrelated").count() == 1
+        assert client.get_collection(legacy.collection_name).count() == 1
 
 
 def main() -> None:
-    assert settings.db_path.is_relative_to(Path(runtime.name)) and settings.offline
-    check_mineru_format()
+    root = Path(sys.argv[1])
+    assert root.is_absolute() and root.name.startswith("pm-test-") and settings.offline
+    assert settings.data_dir.resolve() == root / "data" and settings.db_path.is_relative_to(root)
+    check_mineru_format(root)
     defaults = dict(
         embedding_provider="openai",
         embedding_api_key=secrets.token_hex(10),
@@ -301,11 +365,3 @@ def main() -> None:
         provider_roundtrip(transport)
     assert clients and all(client.is_closed for client in clients)
     print("Chroma, SDK adapter, hybrid QA, publishing, failure fallback and deletion checks passed")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    finally:
-        logging.shutdown()
-        runtime.cleanup()

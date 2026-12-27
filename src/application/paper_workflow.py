@@ -228,7 +228,12 @@ def save_uploaded_pdf_to_library(
     digest = file_sha256(file_bytes)
 
     def lookup() -> dict[str, Any] | None:
-        return find_team_paper_by_hash(team_id, digest, project_id=project_id, match_project=True)
+        existing = find_team_paper_by_hash(
+            team_id, digest, project_id=project_id, match_project=True, include_trash=True
+        )
+        if existing and existing.get("trash_id") is not None:
+            raise ValueError("该文件在本项目的回收站中。请前往论文库恢复，原有笔记和卡片会一起保留。")
+        return existing
 
     # Write outside the transaction. A competing upload may win between
     # the two lookups, in which case only our own staged copy is discarded.

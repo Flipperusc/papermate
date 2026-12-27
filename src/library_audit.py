@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 from collections import Counter
-from pathlib import Path
 from typing import Any
 
 from config import settings
-from src.document_assets import paper_file
 from src.files import contained_path, is_paper_id, paper_output_path
 from src.library_search import references_consistent
+from src.pdf_integrity import pdf_issue
 from src.retrieval.constants import RETRIEVAL_INDEX_VERSION
 from src.retrieval.index_text import build_bm25_search_text
 from src.retrieval.tokenizer import TF_FIELD, term_counts
@@ -63,21 +61,6 @@ def _check_index(conn: sqlite3.Connection, pid: str) -> bool:
     return True
 
 
-def _pdf_issue(paper: dict[str, Any]) -> str | None:
-    try:
-        path: Path = paper_file(paper, "save_path")
-        if path.stat().st_size != paper["file_size_bytes"]:
-            return "pdf_size"
-        if paper["file_sha256"]:
-            with path.open("rb") as source:
-                actual = hashlib.file_digest(source, "sha256").hexdigest()
-            if actual != paper["file_sha256"].lower():
-                return "pdf_digest"
-    except (OSError, ValueError, TypeError, RuntimeError):
-        return "pdf_missing_or_inaccessible"
-    return None
-
-
 def audit_library(conn: sqlite3.Connection) -> dict[str, Any]:
     """Report counts and up to 20 internal IDs. Never include user text or paths."""
     issues: Counter[str] = Counter()
@@ -101,7 +84,7 @@ def audit_library(conn: sqlite3.Connection) -> dict[str, Any]:
         paper = dict(row)
         pid = paper["paper_id"]
         failures = []
-        issue = _pdf_issue(paper)
+        issue = pdf_issue(paper)
         if issue:
             failures.append(issue)
         elif paper["file_sha256"]:

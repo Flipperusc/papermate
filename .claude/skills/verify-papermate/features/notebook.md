@@ -34,7 +34,23 @@ The original-text pane displays a highlighted paragraph containing Marigold.
 
 `self.btn("导出 Markdown").click()`
 
-The download contains the saved Chinese note and the private 复现实验 A7 label. The library can filter on that label, while Iris has no matching labels or papers for the same search. The excerpt added to the earlier draft did not result in a silent database save.
+The download contains the saved Chinese note and the private 复现实验 A7 label. The library can filter on that label, while Iris has no matching labels or papers for the same search. The earlier clip was stored in reading_drafts only. The signed-in reader can recover it after signing out. Verify the actual textarea value after recovery. The displayed saved version and exported Markdown must exclude pending edits.
+
+**Recover a previous version**
+
+Load the pending draft after resetting the test account password. Save it, open 草稿与历史版本 and restore the first version as a new draft. Check the saved row before and after the explicit save. Expect revision 3, two history rows and no draft.
+
+**Compare original passages**
+
+Save excerpts from the guide and the Marigold search. Open 研究笔记, check private notebook export, add an annotation, filter and choose both excerpts for comparison. Verify the Markdown download and that opening the first PDF page leaves the page 2 bookmark intact. A second account must see neither personal notes nor excerpts.
+
+**Check the original PDF**
+
+Search for Introduction in the PDF text layer. Expect a match on page 1 and selectable text. Rotate the preview, then verify the original bookmark is still on page 2.
+
+**Edit from two browsers**
+
+Run `python scripts/verify_notes_ui.py --browser msedge --no-screenshots --output .verify/notes-ui` for rapid edits, conflict recovery and two sessions editing the same draft. The first autosave must keep the tag field in position. The last line entered before resolving a conflict must survive. When one session removes a paper, the other session must return to the workspace on its next edit without changing the note or drafts.
 
 ## Gotchas
 

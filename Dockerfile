@@ -15,7 +15,7 @@ RUN apt-get update \
     && groupadd --gid 10001 papermate \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin papermate
 
-COPY requirements.txt requirements.lock ./
+COPY requirements.txt requirements-models.txt requirements-local.txt requirements.lock ./
 RUN python -m pip install --disable-pip-version-check --default-timeout=120 -c requirements.lock -r requirements.txt \
     && python -m pip check
 

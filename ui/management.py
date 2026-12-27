@@ -2,23 +2,32 @@
 
 from __future__ import annotations
 
-import hmac
 import time
 from typing import Any
 
 import streamlit as st
 
 from config import settings
-from src.auth_service import change_password
-from src.feedback_service import feedback_evidence, list_bad_cases, list_feedback_records, update_bad_case
+from src.auth_service import change_password, revoke_sessions
+from src.feedback_service import (
+    feedback_evidence,
+    list_bad_cases,
+    list_feedback_records,
+    update_bad_case,
+    verify_review_password,
+)
 from src.job_service import online_job_types
+from src.project_files import move_papers, recent_moves
 from src.team_service import (
     add_team_member_by_username,
     create_project,
     create_team,
     list_projects,
     list_team_members,
+    membership_history,
     remove_team_member,
+    rename_project,
+    rename_team,
     require_team_role,
     update_team_member_role,
 )
@@ -26,6 +35,7 @@ from ui.common import (
     JOB,
     ROLE,
     Workspace,
+    display_time,
     empty,
     esc,
     go,
@@ -46,10 +56,120 @@ ROLES = ["viewer", "editor", "admin"]
 def _remove(ctx: Workspace, member: dict[str, Any]) -> None:
     ctx.ensure_current()
     st.text(f"将 {member['username']} 从 {ctx.team_name} 移除。该成员会失去本团队所有项目的访问权限。")
+    if member["role"] != "viewer":
+        st.warning("此人提交的待处理和运行中任务会停止。已发送的请求仍可能计费，已发布的论文将保留。")
     if st.button("确认移除", type="primary"):
         with handle_errors("移除成员"):
-            remove_team_member(ctx.user_id, ctx.team_id, member["user_id"])
+            remove_team_member(
+                ctx.user_id, ctx.team_id, member["user_id"], expected_revision=member["revision"]
+            )
             refresh("成员已移除。")
+
+
+@st.dialog("调整成员权限")
+def _change_role(ctx: Workspace, member: dict[str, Any], role: str) -> None:
+    ctx.ensure_current()
+    st.text(f"{member['username']} · {ROLE[member['role']]} → {ROLE[role]}")
+    if role == "viewer":
+        st.warning("此人提交的待处理和运行中任务会停止。已发送的请求仍可能计费，已发布的论文将保留。")
+    elif role == "admin":
+        st.warning("管理员可管理成员和项目、永久删除回收站资料，经过管理密码验证后可查看团队反馈。")
+    else:
+        st.caption("编辑者可以导入论文、发起处理任务和问答，也可以将论文移入回收站。")
+    if st.button("确认调整", type="primary"):
+        with handle_errors("调整成员权限"):
+            update_team_member_role(
+                ctx.user_id, ctx.team_id, member["user_id"], role, expected_revision=member["revision"]
+            )
+            refresh("成员权限已更新。")
+
+
+def _member_log(ctx: Workspace) -> None:
+    panel = st.expander("成员变更记录", icon=":material/history:", on_change="rerun")
+    if not panel.open:
+        return
+    with panel:
+        st.caption("从本次升级起记录邀请、权限变更和移除。仅团队管理员与所有者可见。")
+        entries = paged_records(
+            "membership_page",
+            (ctx.team_id,),
+            lambda limit, offset: membership_history(ctx.user_id, ctx.team_id, limit=limit, offset=offset),
+            size=12,
+        )
+        if not entries:
+            st.caption("还没有成员变更记录。")
+        for event in entries:
+            actor, member = event["actor"] or "已删除账户", event["member"] or "已删除账户"
+            before = ROLE.get(event["old_role"], "未加入")
+            after = ROLE.get(event["new_role"], "已移除")
+            summary = f"{member} · {before} → {after}"
+            description = f"{display_time(event['created_at'])} · {actor} 操作"
+            if event["stopped_jobs"]:
+                jobs = "、".join(f"#{i} {JOB.get(kind, kind)}" for i, kind in event["attempts"])
+                description += f" · 停止了该成员的 {event['stopped_jobs']} 个任务（{jobs}{' 等' if event['stopped_jobs'] > 20 else ''}）"
+            st.html(
+                f'<article class="pm-journal pm-membership"><h2>{esc(summary)}</h2><div class="pm-meta">{esc(description)}</div></article>'
+            )
+
+
+@st.dialog("修改团队名称")
+def _rename_team(ctx: Workspace) -> None:
+    ctx.ensure_current()
+    with st.form(f"rename_team_{ctx.team_id}", border=False):
+        name = st.text_input("新团队名称", value=ctx.team_name, max_chars=40)
+        st.caption("所有成员都会看到新名称。团队下的项目和资料保持不变。")
+        if st.form_submit_button("保存团队名称", type="primary"):
+            with handle_errors("更新团队名称"):
+                rename_team(ctx.user_id, ctx.team_id, name, expected_name=ctx.team_name)
+                refresh("已更新团队名称。")
+
+
+@st.dialog("修改项目名称")
+def _rename_project(ctx: Workspace, project: dict[str, Any]) -> None:
+    ctx.ensure_current()
+    with st.form("rename_project", border=False):
+        name = st.text_input("新项目名称", value=project["name"], max_chars=40)
+        if st.form_submit_button("保存项目名称", type="primary"):
+            with handle_errors("更新项目"):
+                rename_project(
+                    ctx.user_id, ctx.team_id, project["project_id"], name, expected_name=project["name"]
+                )
+                refresh("已更新项目名称。")
+
+
+@st.dialog("移回原项目")
+def _undo_move(ctx: Workspace, item: dict[str, Any]) -> None:
+    ctx.ensure_current()
+    st.text(f"将 {item['file_name']} 从 {item['target']} 移回 {item['source']}。")
+    if st.button("确认移回", type="primary"):
+        with handle_errors("移回论文"):
+            move_papers(
+                ctx.user_id,
+                ctx.team_id,
+                item["source_id"],
+                {item["paper_id"]: (item["target_id"], item["library_revision"])},
+            )
+            refresh("已移回原项目。")
+
+
+def _move_log(ctx: Workspace) -> None:
+    panel = st.expander("最近的论文移动记录", icon=":material/history:", on_change="rerun")
+    if not panel.open:
+        return
+    with panel:
+        items = recent_moves(ctx.user_id, ctx.team_id)
+        if not items:
+            st.caption("暂无移动记录。可在论文库的批量处理中选择目标项目。")
+        else:
+            st.caption("显示最近 20 次移动。只有每篇论文的最后一次移动可直接移回。")
+        for item in items:
+            st.html(
+                f'<div class="pm-line"><strong>{esc(item["file_name"])}</strong></div>'
+                f'<div class="pm-meta">{esc(item["source"] or "未归档")} → {esc(item["target"])} · '
+                f"{esc(item['username'] or '已移除用户')} · {display_time(item['moved_at'])}</div>"
+            )
+            if item["reversible"] and st.button("移回原项目", key=f"undo_{item['move_id']}", type="tertiary"):
+                _undo_move(ctx, item)
 
 
 def render_team(ctx: Workspace) -> None:
@@ -58,21 +178,26 @@ def render_team(ctx: Workspace) -> None:
     members, projects = st.tabs(["成员与权限", "项目与团队"], key="team_tabs", on_change="rerun")
     if members.open:
         with members:
-            with st.expander("添加成员", icon=":material/person_add:"):
+            counter = f"invite_sequence_{ctx.scope}"
+            sequence = st.session_state.get(counter, 0)
+            invite = f"invite_{ctx.scope}_{sequence}"
+            with st.expander("添加成员", icon=":material/person_add:", key=f"{invite}_panel"):
                 st.caption(
                     "只读成员可以阅读。编辑者可导入、删除论文、提交任务和问答。管理员还可管理成员和项目。"
                 )
-                with st.form("invite_member", border=False):
-                    name = st.text_input("已有账户的用户名", max_chars=32)
-                    role = st.selectbox("成员权限", ROLES, format_func=ROLE.get)
+                with st.form(invite, border=False):
+                    name = st.text_input("已有账户的用户名", max_chars=32, key=f"{invite}_name")
+                    role = st.selectbox("成员权限", ROLES, format_func=ROLE.get, key=f"{invite}_role")
                     if st.form_submit_button("添加到团队", type="primary"):
                         with handle_errors("添加成员"):
                             add_team_member_by_username(ctx.user_id, ctx.team_id, name, role)
+                            st.session_state[counter] = sequence + 1
                             refresh("成员已加入当前团队。")
             rows = list_team_members(ctx.user_id, ctx.team_id)
             section("团队成员", f"{len(rows)} 人")
             for member in rows:
                 uid = member["user_id"]
+                version = f"{ctx.team_id}_{uid}_{member['revision']}"
                 with st.container(key=f"pm_row_member_{uid}", horizontal=True, vertical_alignment="center"):
                     st.html(
                         f'<div class="pm-line"><div><strong>{esc(member["username"])}</strong>'
@@ -84,21 +209,32 @@ def render_team(ctx: Workspace) -> None:
                             ROLES,
                             format_func=ROLE.get,
                             index=ROLES.index(member["role"]),
-                            key=f"member_role_{uid}",
+                            key=f"member_role_{version}",
                             label_visibility="collapsed",
                             width=130,
                         )
-                        if st.button("保存", key=f"save_{uid}", disabled=member["role"] == change):
-                            update_team_member_role(ctx.user_id, ctx.team_id, uid, change)
-                            refresh("成员权限已更新。")
-                        if st.button("移除", key=f"remove_{uid}", type="tertiary"):
+                        if st.button("保存", key=f"save_{version}", disabled=member["role"] == change):
+                            _change_role(ctx, member, change)
+                        if st.button("移除", key=f"remove_{version}", type="tertiary"):
                             _remove(ctx, member)
+            _member_log(ctx)
     if projects.open:
         with projects:
+            if ctx.role == "owner" and st.button("修改团队名称", icon=":material/edit:", type="tertiary"):
+                _rename_team(ctx)
             section("当前团队的项目")
             for item in list_projects(ctx.user_id, ctx.team_id):
                 suffix = " · 当前项目" if item["project_id"] == ctx.project_id else ""
-                st.text(f"{item['name']}{suffix}")
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    st.text(f"{item['name']}{suffix}")
+                    if st.button(
+                        "重命名",
+                        icon=":material/edit:",
+                        type="tertiary",
+                        key=f"project_name_{item['project_id']}",
+                    ):
+                        _rename_project(ctx, item)
+            _move_log(ctx)
             with st.form("create_project", border=True):
                 name = st.text_input("项目名称", max_chars=40)
                 if st.form_submit_button("创建并切换项目", type="primary"):
@@ -128,10 +264,10 @@ def _authenticate_review(ctx: Workspace) -> bool:
     with st.form("review", border=False, clear_on_submit=True):
         password = st.text_input("反馈管理密码", type="password", max_chars=1024)
         if st.form_submit_button("查看反馈", type="primary"):
-            if hmac.compare_digest(password.encode(), settings.admin_password.encode()):
-                st.session_state["feedback_scope"] = (ctx.scope, time.monotonic() + 900)
-                st.rerun()
-            else:
+            with handle_errors("验证反馈管理密码"):
+                if verify_review_password(ctx.user_id, ctx.team_id, ctx.session_version, password):
+                    st.session_state["feedback_scope"] = (ctx.scope, time.monotonic() + 900)
+                    st.rerun()
                 st.error("管理密码不正确。")
     return False
 
@@ -229,12 +365,72 @@ def render_feedback(ctx: Workspace) -> None:
                 section(f"本页 {len(records)} 条反馈", f"其中 {negative} 条需要改进")
                 for row in records:
                     with st.expander(
-                        f"#{row['feedback_id']} · {row['feedback_type']} · {row['created_at']} UTC"
+                        f"#{row['feedback_id']} · {row['feedback_type']} · {display_time(row['created_at'])}"
                     ):
                         st.text(f"{row['username']} · {row['file_name'] or '论文已移除'}")
                         st.text(row["question"] or "未记录问题")
                         st.text(row["answer"] or "未记录回答")
                         st.text(row["comment"] or "没有补充说明")
+
+
+@st.dialog("退出所有设备")
+def _sign_out_everywhere(ctx: Workspace) -> None:
+    ctx.ensure_current()
+    st.write("这台设备会立即退出。其他设备下次操作时需要重新登录。")
+    st.caption("已保存的笔记和草稿会保留。请先保存其他窗口里尚未提交的内容。")
+    with st.container(horizontal=True):
+        if st.button("确认全部退出", type="primary", icon=":material/logout:"):
+            with handle_errors("退出所有设备"):
+                revoke_sessions(ctx.user_id, session_version=ctx.session_version)
+                switch_account("已退出所有设备，请重新登录。")
+        if st.button("取消"):
+            st.rerun()
+
+
+@st.fragment
+def _personal_export(ctx: Workspace) -> None:
+    from src.personal_export import GROUPS, PersonalExport
+
+    ctx.ensure_current()
+    st.write(f"导出「{ctx.project_name}」中我保存的资料")
+    st.caption("解压后打开 index.html 离线阅读，也可用 research.json 处理数据。文件未加密，请妥善保管。")
+    selected = tuple(
+        key
+        for key, title in GROUPS.items()
+        if st.checkbox(title, value=True, key=f"export_{ctx.scope}_{key}")
+    )
+    if not selected:
+        st.caption("请至少选择一类资料。")
+        return
+    with handle_errors("核对资料范围"):
+        bundle = PersonalExport(ctx.user_id, ctx.team_id, ctx.project_id, selected)
+        size = bundle.estimate()
+        if size.warning:
+            st.info(size.warning)
+            return
+        labels = {
+            "reading": "阅读记录",
+            "tags": "标签",
+            "topics": "专题",
+            "excerpts": "摘录",
+            "searches": "检索",
+            "annotations": "批注",
+            "answers": "问答",
+            "cards": "卡片",
+        }
+        st.caption(
+            " · ".join(f"{label} {size.counts[key]}" for key, label in labels.items() if size.counts.get(key))
+        )
+        st.download_button(
+            "下载个人资料",
+            ctx.download(bundle.download),
+            "PaperMate-我的研究资料.zip",
+            "application/zip",
+            icon=":material/download:",
+            on_click="ignore",
+            key=f"bundle_{ctx.scope}_{'_'.join(selected)}",
+        )
+        st.caption("仅含所选项目的当前记录。原始 PDF、草稿、历史版本、回收站和其他成员的内容均不收录。")
 
 
 def render_settings(ctx: Workspace) -> None:
@@ -263,7 +459,24 @@ def render_settings(ctx: Workspace) -> None:
                         with handle_errors("修改密码"):
                             change_password(ctx.user_id, current, new)
                             switch_account("密码已修改，请重新登录。")
+        if st.button(
+            "退出所有设备", icon=":material/devices_off:", help="其他窗口下次操作时也需要重新登录。"
+        ):
+            _sign_out_everywhere(ctx)
+        panel = st.expander("导出我的研究资料", icon=":material/folder_zip:", on_change="rerun")
+        if panel.open:
+            with panel:
+                _personal_export(ctx)
         section("服务能力", "离线模式" if settings.offline else "按配置使用服务")
+        from src.diagnostics import missing_model_packages, model_install_command
+
+        if missing := missing_model_packages():
+            st.warning(
+                f"当前环境缺少 {'、'.join(missing)}，部分已配置的服务无法运行。本地阅读和关键词检索仍然可用。"
+            )
+            if ctx.manager:
+                st.caption("在应用和后台任务使用的环境中安装对应依赖，再重启两者。")
+                st.code(model_install_command(), language="bash")
         features = [
             (
                 "PDF 解析",

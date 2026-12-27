@@ -6,8 +6,8 @@ import re
 from typing import Any
 
 from src.errors import AppError, ErrorCode
+from src.external_call import RequestInterrupted, safe_error_message
 from src.logger import get_logger
-from src.vector_store import VectorStore
 
 logger = get_logger(__name__)
 
@@ -21,14 +21,20 @@ class VectorRetriever:
     def search(self, paper_id: str, query: str, top_k: int = 20) -> list[dict]:
         """Search Chroma via VectorStore and return a common result shape."""
         try:
-            vector_store = self.vector_store or VectorStore()
-            matches = vector_store.search(paper_id=paper_id, query=query, top_k=top_k)
+            if self.vector_store is None:
+                from src.vector_store import VectorStore
+
+                matches = VectorStore().search(paper_id=paper_id, query=query, top_k=top_k, published=True)
+            else:
+                matches = self.vector_store.search(paper_id=paper_id, query=query, top_k=top_k)
             return [
                 self._normalize_match(match, rank, paper_id) for rank, match in enumerate(matches, start=1)
             ]
+        except RequestInterrupted:
+            raise
         except Exception as exc:
-            logger.exception("Vector retrieval failed. paper_id=%s", paper_id)
-            detail = str(exc)
+            logger.warning("Vector retrieval failed. paper_id=%s error=%s", paper_id, safe_error_message(exc))
+            detail = str(getattr(exc, "detail", None) or exc)
             if "index_version" in detail or "rebuild index" in detail:
                 user_message = "当前论文向量索引版本过旧，请重新构建论文索引。"
             else:

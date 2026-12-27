@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -12,11 +13,13 @@ from filelock import FileLock
 from config import settings
 from src.chunk_metadata import metadata_json
 from src.embedding_client import ZHIPU_PROVIDERS, EmbeddingClient
-from src.errors import ErrorCode, VectorStoreError
+from src.errors import ErrorCode, LeaseLostError, VectorStoreError
 from src.retrieval.constants import RETRIEVAL_INDEX_VERSION
 from src.retrieval.index_text import build_enriched_chunk_text
 
 COLLECTION_NAME = "papermate_chunks"
+# Limit the lifetime of high-dimensional Python float lists to one group.
+SNAPSHOT_BATCH = 256
 
 
 @contextmanager
@@ -49,6 +52,7 @@ class VectorStore:
         self.collection_name = collection_name or collection_name_for_embedding(self.embedding_client)
 
         self.collection = None
+        self._explicit_name = collection_name
 
     @contextmanager
     def _collection(self) -> Iterator[Any]:
@@ -61,18 +65,43 @@ class VectorStore:
             )
 
     def add_chunks(
-        self, chunks: list[dict[str, Any]], *, before_write: Callable[[], None] | None = None
+        self,
+        chunks: list[dict[str, Any]],
+        *,
+        before_write: Callable[[], None] | None = None,
+        snapshot: str | None = None,
     ) -> int:
         """Embed and upsert chunks into Chroma."""
         if not chunks:
             return 0
 
-        ids = [str(chunk["chunk_id"]) for chunk in chunks]
+        if snapshot and (
+            not re.fullmatch(r"pm:[a-f0-9]{32}", snapshot) or len({c["paper_id"] for c in chunks}) != 1
+        ):
+            raise ValueError("向量快照必须对应一篇论文。")
+        if snapshot:
+            # Each group belongs to a single unpublished namespace. Release
+            # the client and the file lock between external embedding calls.
+            written = 0
+            for start in range(0, len(chunks), SNAPSHOT_BATCH):
+                if before_write is not None:
+                    before_write()
+                written += self._add_group(chunks[start : start + SNAPSHOT_BATCH], before_write, snapshot)
+            return written
+        # Legacy writes reconcile stale IDs against the entire input set.
+        return self._add_group(chunks, before_write, None)
+
+    def _add_group(
+        self, chunks: list[dict[str, Any]], before_write: Callable[[], None] | None, snapshot: str | None
+    ) -> int:
+        prefix = f"{snapshot}:" if snapshot else ""
+        ids = [prefix + str(chunk["chunk_id"]) for chunk in chunks]
         documents = [build_enriched_chunk_text(chunk) for chunk in chunks]
         metadatas = [
             {
                 "chunk_id": str(chunk["chunk_id"]),
-                "paper_id": str(chunk["paper_id"]),
+                "paper_id": snapshot or str(chunk["paper_id"]),
+                **({"source_paper_id": str(chunk["paper_id"])} if snapshot else {}),
                 "chunk_index": int(chunk["chunk_index"]),
                 "page_num": int(chunk["page_num"]),
                 "section_title": str(chunk.get("section_title") or ""),
@@ -102,6 +131,9 @@ class VectorStore:
                         embeddings=embeddings[start:end],
                         metadatas=metadatas[start:end],
                     )
+                if snapshot:
+                    # A fresh snapshot has no stale keys and must never prune the previous version.
+                    return len(ids)
                 keep = set(ids)
                 for paper_id in {str(c["paper_id"]) for c in chunks}:
                     old = collection.get(where={"paper_id": paper_id}, include=[])
@@ -110,6 +142,8 @@ class VectorStore:
                         if before_write is not None:
                             before_write()
                         collection.delete(ids=stale[start : start + 512])
+        except (LeaseLostError, PermissionError):
+            raise
         except Exception as exc:
             raise VectorStoreError(ErrorCode.VECTOR_STORE_WRITE_FAILED, detail=str(exc)) from exc
 
@@ -149,16 +183,37 @@ class VectorStore:
         except Exception as exc:
             raise VectorStoreError(ErrorCode.VECTOR_STORE_WRITE_FAILED, detail=str(exc)) from exc
 
-    def search(self, paper_id: str, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+    @contextmanager
+    def _reader(self, paper_id: str, published: bool) -> Iterator[tuple[Any, str]]:
+        if not published or self.collection is not None:
+            with self._collection() as collection:
+                yield collection, paper_id
+            return
+        from src.vector_snapshots import query_target
+
+        with local_chroma() as client:
+            namespace, name = query_target(paper_id, self.collection_name)
+            if not name:
+                name = self._explicit_name or _legacy_name(self.embedding_client)
+            yield client.get_collection(name), namespace
+
+    def search(
+        self, paper_id: str, query: str, top_k: int = 5, *, published: bool = False
+    ) -> list[dict[str, Any]]:
         """Search for relevant chunks."""
+        if published:
+            # Skip the external embedding request on a known model mismatch.
+            from src.vector_snapshots import query_target
+
+            query_target(paper_id, self.collection_name)
         query_embedding = self.embedding_client.embed([query])[0]
 
         try:
-            with self._collection() as collection:
+            with self._reader(paper_id, published) as (collection, namespace):
                 result = collection.query(
                     query_embeddings=[query_embedding],
                     n_results=max(1, top_k),
-                    where={"paper_id": paper_id},
+                    where={"paper_id": namespace},
                     include=["documents", "metadatas", "distances"],
                 )
         except Exception as exc:
@@ -180,8 +235,8 @@ class VectorStore:
             text = metadata.get("text") or documents[index]
             matches.append(
                 {
-                    "chunk_id": chunk_id,
-                    "paper_id": metadata.get("paper_id", paper_id),
+                    "chunk_id": metadata.get("chunk_id") or chunk_id,
+                    "paper_id": metadata.get("source_paper_id") or metadata.get("paper_id", paper_id),
                     "chunk_index": metadata.get("chunk_index"),
                     "page_num": metadata.get("page_num", 0),
                     "section_title": metadata.get("section_title", ""),
@@ -199,7 +254,16 @@ class VectorStore:
 
 
 def collection_name_for_embedding(embedding_client: EmbeddingClient) -> str:
-    """Return a Chroma collection name that avoids cross-provider dimension conflicts."""
+    """New builds isolate full model identities even when the readable prefix is truncated."""
+    identity = embedding_client.identity()
+    version = f"{identity}\0{RETRIEVAL_INDEX_VERSION}"
+    suffix = hashlib.sha256(version.encode()).hexdigest()[:20]
+    label = safe_chroma_collection_name(identity, max_length=24)
+    return f"{COLLECTION_NAME}_{label}_{suffix}"
+
+
+def _legacy_name(embedding_client: EmbeddingClient) -> str:
+    """Unversioned papers still use the original collection until rebuilt."""
     version_suffix = safe_chroma_collection_name(RETRIEVAL_INDEX_VERSION, max_length=48)
     if embedding_client.provider not in ZHIPU_PROVIDERS:
         return safe_chroma_collection_name(f"{COLLECTION_NAME}_{version_suffix}")

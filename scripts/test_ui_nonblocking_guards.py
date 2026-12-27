@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -51,27 +52,55 @@ def test_document_cache():
 
 def test_lazy_pdf():
     fake = fake_streamlit()
-    fake.segmented_control.return_value = "原文"
+    mode, scale = "原文", 100
+    fake.segmented_control.side_effect = lambda label, *args, **kwargs: scale if label == "预览比例" else mode
     with (
         patch.object(reader, "st", fake),
         patch.object(reader, "_reader_actions", return_value=("", "section")),
         patch.object(reader, "_existing", return_value=None),
+        patch.object(reader, "pdf_issue", return_value=None),
         patch.object(reader, "pdf_page") as render,
+        patch.object(reader, "annotation_tools", return_value=[]) as marks,
+        patch.object(reader, "render_page_comments") as comments,
+        patch.object(reader, "_find_in_pdf", return_value="") as highlight,
         patch.object(reader, "_display_text", return_value=("paper", [])),
         patch.object(Path, "read_bytes", side_effect=AssertionError("eager file read")),
     ):
         reader.render_reader(CTX, PAPER, {})
         render.assert_not_called()
-        fake.segmented_control.return_value = "PDF"
+        marks.assert_not_called()
+        mode = "PDF"
         with patch.object(reader, "_existing", return_value=Path(__file__)):
             render.return_value = (b"png", 2)
             fake.number_input.return_value = 1
             reader.render_reader(CTX, PAPER, {})
             reader.render_reader(CTX, PAPER, {})
-            render.assert_called_once_with(PAPER, 1)
+            render.assert_called_once_with(PAPER, 1, highlight="", rotation=0)
             fake.number_input.return_value = 2
             reader.render_reader(CTX, PAPER, {})
-            render.assert_called_with(PAPER, 2)
+            render.assert_called_with(PAPER, 2, highlight="", rotation=0)
+            highlight.return_value = "test"
+            reader.render_reader(CTX, PAPER, {})
+            render.assert_called_with(PAPER, 2, highlight="test", rotation=0)
+            fake.session_state["pdf_rotation_p1"] = 90
+            reader.render_reader(CTX, PAPER, {})
+            reader.render_reader(CTX, PAPER, {})
+            render.assert_called_with(PAPER, 2, highlight="test", rotation=90)
+            assert render.call_count == 4
+            marks.return_value = [{"phrase": "alpha", "comment": "one"}]
+            reader.render_reader(CTX, PAPER, {})
+            render.assert_called_with(PAPER, 2, highlight="test", rotation=90, marks=("alpha",))
+            marks.return_value[0]["comment"] = "updated"
+            reader.render_reader(CTX, PAPER, {})
+            comments.assert_called_with(CTX, "p1", marks.return_value)
+            assert render.call_count == 5
+            scale = 200
+            reader.render_reader(CTX, PAPER, {})
+            render.assert_called_with(PAPER, 2, highlight="test", rotation=90, marks=("alpha",), width=1800)
+            marks.return_value.clear()
+            reader.render_reader(CTX, PAPER, {})
+            render.assert_called_with(PAPER, 2, highlight="test", rotation=90, width=1800)
+            assert render.call_count == 7
 
 
 def test_refresh():
@@ -119,12 +148,12 @@ def test_session_fences():
     with (
         patch.object(common, "st", fake),
         patch.object(common, "get_user_by_id", return_value={"session_version": 1}) as account,
-        patch.object(common, "get_user_team_role", return_value="owner") as membership,
+        patch.object(common, "current_membership", return_value=("owner", 0)) as membership,
     ):
         download = CTX.download(produce)
         assert download() == b"data"
         CTX.ensure_current()
-        for role, version in [(None, 1), ("viewer", 1), ("owner", 2)]:
+        for role, version in [(None, 1), (("viewer", 0), 1), (("owner", 2), 1), (("owner", 0), 2)]:
             membership.return_value = role
             account.return_value = {"session_version": version}
             for fn, error in ((download, PermissionError), (CTX.ensure_current, Rerun)):
@@ -172,7 +201,34 @@ def test_reading_guide():
     }
 
 
+def test_material_icons():
+    """Unsupported icons fail at render time even when their branch is rarely opened."""
+    from streamlit.string_util import validate_icon_or_emoji
+
+    for file in [PROJECT_ROOT / "app.py", *(PROJECT_ROOT / "ui").glob("*.py")]:
+        for icon in re.findall(r":material/[a-z0-9_]+:", file.read_text(encoding="utf-8")):
+            assert validate_icon_or_emoji(icon) == icon, (file, icon)
+
+
+def test_local_time():
+    with patch.object(common, "st", fake_streamlit()) as browser:
+        browser.context.timezone = "Asia/Shanghai"
+        assert common.display_time("2024-12-31 18:00:00") == "2025-01-01 02:00:00 UTC+08:00"
+        assert common.display_time("2024-12-31T17:00:00Z", date_only=True) == "2025-01-01"
+        browser.context.timezone = "America/New_York"
+        assert common.display_time("2025-11-02 05:30:00", minutes=True) == "2025-11-02 01:30 UTC-04:00"
+        assert common.display_time("2025-11-02 06:30:00", minutes=True) == "2025-11-02 01:30 UTC-05:00"
+        browser.context.timezone = "Asia/Kathmandu"
+        assert common.display_time("2025-01-01T00:00:00+08:00") == "2024-12-31 21:45:00 UTC+05:45"
+        for name in (None, "", "Invalid/Timezone", "../etc"):
+            browser.context.timezone = name
+            assert common.display_time("2025-01-01 09:20:14") == "2025-01-01 09:20:14 UTC"
+            assert common.display_time("<bad-data>") == "时间未记录"
+
+
 def test_display_safety():
+    assert reader._source_link('pm-source-abc" onload="bad()') == ""
+    assert reader._source_link("pm-source-1").startswith(' data-pm-source="pm-source-1"')
     html = render_markdown(
         '# Paper\n\n$x^2$\n\n<script>unsafe()</script><a href="javascript:bad()">click</a>'
         '<img src="https://example.invalid/pixel" onerror="alert(0)">'
@@ -190,5 +246,7 @@ if __name__ == "__main__":
     test_refresh()
     test_session_fences()
     test_reading_guide()
+    test_material_icons()
     test_display_safety()
+    test_local_time()
     print("UI load, cache, processing state and document safety checks passed")

@@ -32,6 +32,14 @@ After the queue completes, 中文译文 and 双语对照 show the translated res
 
 Open 核对当时的原文依据 and verify the matching Marigold passage and BM25 score. Filter for 已解决, relock the admin screen and find the question in private history. The user sees the updated status. The moderator's solution remains private.
 
+## Personal history
+
+Ask the same question twice. Both answers must be selectable. Star one, then open 研究笔记 → 问答. Filter by the answer text, star and feedback status. Download the answer and return from its cited PDF page. Check the filters and the selected question. The shared answer can be removed from personal history, leaving the original team review accessible to an authenticated administrator. Deleting the other private answer removes it from the database. The resulting notebook export must contain neither answer.
+
 ## Gotchas
 
 This command uses randomly generated credentials only within the temporary test environment. Do not point it at a real provider or reuse the fixture data. Check `report.json` for the passing checks and cleanup. This run verifies the integration and makes no claim about the quality or availability of hosted models.
+
+## Confirm queue controls during a request
+
+The loopback fixture holds a second card request open. Submit a project check in the same worker lane. Filter by current project and 项目检查, preview the queue, cancel just that check and then retry it. Change the filter to 文献卡片 and cancel the running request. Release the local response and confirm that the original card is still the only saved card and the queued check succeeded.

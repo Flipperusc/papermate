@@ -5,10 +5,14 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import IO, Any
+
+# PyMuPDF must not be entered concurrently by Streamlit sessions or download callbacks.
+PDF_LOCK = threading.Lock()
 
 
 class StagedFile:

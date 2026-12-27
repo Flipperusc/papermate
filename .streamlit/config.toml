@@ -5,6 +5,10 @@ headless = true
 maxUploadSize = 200
 enableXsrfProtection = true
 
+[runner]
+# Serialize reruns within one session while callbacks publish versioned edits.
+fastReruns = false
+
 [browser]
 gatherUsageStats = false
 

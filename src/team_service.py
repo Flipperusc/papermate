@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 from typing import Any
 
-from src.db import db_session, init_db, transaction
+from src.db import db_session, init_db, read_snapshot, transaction
+from src.job_status import revoke_member_jobs
 
 ROLE_ORDER = {
     "viewer": 10,
@@ -20,7 +23,7 @@ DEFAULT_PROJECT_NAME = "默认项目"
 def normalize_team_name(name: str) -> str:
     """Return a safe team or project name."""
     clean_name = re.sub(r"\s+", " ", str(name or "")).strip()
-    if not clean_name:
+    if not clean_name or "\x00" in clean_name:
         raise ValueError("名称不能为空。")
     if len(clean_name) > 40:
         raise ValueError("名称最多 40 个字符。")
@@ -144,17 +147,24 @@ def ensure_default_project_for_connection(
     }
 
 
+# A chronological key distinguishes remove/re-add even if the role and
+# timestamps are identical. Existing memberships have revision zero.
+MEMBER_REVISION = """COALESCE((SELECT change_id FROM membership_changes h
+    WHERE h.team_id=m.team_id AND h.member_id=m.user_id ORDER BY change_id DESC LIMIT 1),0)"""
+
+
 def list_user_teams(user_id: int) -> list[dict[str, Any]]:
     """Return teams visible to a user."""
     init_db()
     with db_session() as connection:
         rows = connection.execute(
-            """
+            f"""
             SELECT
                 t.team_id,
                 t.name,
                 t.owner_user_id,
                 m.role,
+                {MEMBER_REVISION} AS membership_revision,
                 t.created_at,
                 t.updated_at
             FROM team_members m
@@ -165,6 +175,17 @@ def list_user_teams(user_id: int) -> list[dict[str, Any]]:
             (int(user_id),),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def current_membership(user_id: int, team_id: int) -> tuple[str, int] | None:
+    init_db()
+    with db_session() as db:
+        row = db.execute(
+            f"""SELECT m.role,{MEMBER_REVISION} AS revision FROM team_members m
+                            WHERE m.team_id=? AND m.user_id=?""",
+            (team_id, user_id),
+        ).fetchone()
+    return (row["role"], row["revision"]) if row else None
 
 
 def get_user_team_role(user_id: int, team_id: int) -> str | None:
@@ -192,10 +213,8 @@ def require_team_role(user_id: int, team_id: int, minimum_role: str = "viewer") 
 
 def list_projects(user_id: int, team_id: int) -> list[dict[str, Any]]:
     """Return projects for a team visible to a user."""
-    require_team_role(user_id, team_id, "viewer")
-    init_db()
-    with db_session() as connection:
-        ensure_default_project_for_connection(connection, team_id, user_id)
+    with read_snapshot() as connection:
+        require_team_role(user_id, team_id, "viewer")
         rows = connection.execute(
             """
             SELECT project_id, team_id, name, created_by_user_id, created_at, updated_at
@@ -205,9 +224,16 @@ def list_projects(user_id: int, team_id: int) -> list[dict[str, Any]]:
             """,
             (int(team_id),),
         ).fetchall()
-    return [dict(row) for row in rows]
+    if rows:
+        return [dict(row) for row in rows]
+    # Repair a legacy team with no projects only after checking again
+    # under a write lock. Normal navigation always remains read-only.
+    with transaction() as connection:
+        require_team_role(user_id, team_id, "viewer")
+        return [ensure_default_project_for_connection(connection, team_id, user_id)]
 
 
+@read_snapshot()
 def get_project(project_id: int, user_id: int, team_id: int | None = None) -> dict[str, Any] | None:
     """Return one project if visible to user."""
     init_db()
@@ -271,9 +297,9 @@ def get_team(team_id: int, user_id: int) -> dict[str, Any] | None:
 
 def create_project(user_id: int, team_id: int, name: str) -> dict[str, Any]:
     """Create a project inside a team."""
-    require_team_role(user_id, team_id, "admin")
     clean_name = normalize_team_name(name)
-    with db_session() as connection:
+    with transaction() as connection:
+        require_team_role(user_id, team_id, "admin")
         cursor = connection.execute(
             """
             INSERT INTO projects (team_id, name, created_by_user_id)
@@ -286,15 +312,48 @@ def create_project(user_id: int, team_id: int, name: str) -> dict[str, Any]:
     return project or {"project_id": project_id, "team_id": int(team_id), "name": clean_name}
 
 
+def rename_project(user_id: int, team_id: int, project_id: int, name: str, *, expected_name: str) -> None:
+    clean = normalize_team_name(name)
+    with transaction() as conn:
+        require_team_role(user_id, team_id, "admin")
+        if conn.execute(
+            "SELECT 1 FROM projects WHERE team_id=? AND name=? AND project_id<>?",
+            (team_id, clean, project_id),
+        ).fetchone():
+            raise ValueError("本团队已有同名项目，请使用其他名称。")
+        updated = conn.execute(
+            """UPDATE projects SET name=?,updated_at=CURRENT_TIMESTAMP
+               WHERE project_id=? AND team_id=? AND name=?""",
+            (clean, project_id, team_id, expected_name),
+        )
+        if not updated.rowcount:
+            raise ValueError("项目名称已更改或项目不再可用，请刷新后重试。")
+
+
+def rename_team(user_id: int, team_id: int, name: str, *, expected_name: str) -> None:
+    clean = normalize_team_name(name)
+    with transaction() as db:
+        require_team_role(user_id, team_id, "owner")
+        updated = db.execute(
+            """UPDATE teams SET name=?,updated_at=CURRENT_TIMESTAMP
+               WHERE team_id=? AND owner_user_id=? AND name=?""",
+            (clean, team_id, user_id, expected_name),
+        )
+        if not updated.rowcount:
+            raise ValueError("团队名称已变化，请刷新后重试。")
+
+
+@read_snapshot()
 def list_team_members(user_id: int, team_id: int) -> list[dict[str, Any]]:
     """Return team members when requester can see the team."""
     require_team_role(user_id, team_id, "viewer")
     with db_session() as connection:
         rows = connection.execute(
-            """
+            f"""
             SELECT
                 m.team_id,
                 m.user_id,
+                {MEMBER_REVISION} AS revision,
                 u.username,
                 m.role,
                 m.created_at,
@@ -316,6 +375,46 @@ def list_team_members(user_id: int, team_id: int) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def _change(
+    db: sqlite3.Connection,
+    team_id: int,
+    actor_id: int,
+    member_id: int,
+    old: str | None,
+    new: str | None,
+) -> int:
+    # Before membership history was introduced, a removed account could
+    # leave an unclaimed job behind. Do not revive it when granting access.
+    stopped = revoke_member_jobs(db, team_id, member_id) if not can_write(old) or not can_write(new) else []
+    entry = db.execute(
+        """INSERT INTO membership_changes(team_id,actor_id,member_id,old_role,new_role,stopped_jobs,stopped_ids_json)
+            VALUES(?,?,?,?,?,?,?)""",
+        (team_id, actor_id, member_id, old, new, len(stopped), json.dumps(stopped[:20])),
+    )
+    return int(entry.lastrowid)
+
+
+def membership_history(
+    user_id: int, team_id: int, *, limit: int = 15, offset: int = 0
+) -> list[dict[str, Any]]:
+    with read_snapshot() as db:
+        require_team_role(user_id, team_id, "admin")
+        rows = db.execute(
+            """SELECT h.change_id,h.old_role,h.new_role,h.stopped_jobs,h.stopped_ids_json,h.created_at,
+                      a.username AS actor,m.username AS member
+               FROM membership_changes h LEFT JOIN users a ON a.user_id=h.actor_id
+               LEFT JOIN users m ON m.user_id=h.member_id WHERE h.team_id=?
+               ORDER BY h.change_id DESC LIMIT ? OFFSET ?""",
+            (team_id, min(100, max(1, limit)), max(0, offset)),
+        )
+        events = []
+        for row in rows:
+            entry = dict(row)
+            entry["attempts"] = json.loads(entry.pop("stopped_ids_json"))
+            events.append(entry)
+        return events
+
+
 def add_team_member_by_username(
     requester_user_id: int,
     team_id: int,
@@ -323,7 +422,6 @@ def add_team_member_by_username(
     role: str = "viewer",
 ) -> dict[str, Any]:
     """Add an existing user to a team by username."""
-    require_team_role(requester_user_id, team_id, "admin")
     clean_role = normalize_role(role)
     if clean_role == "owner":
         raise ValueError("不能直接添加 owner 角色成员。")
@@ -351,7 +449,9 @@ def add_team_member_by_username(
             """,
             (int(team_id), int(user["user_id"]), clean_role),
         )
+        revision = _change(connection, team_id, requester_user_id, user["user_id"], None, clean_role)
     return {
+        "revision": revision,
         "team_id": int(team_id),
         "user_id": int(user["user_id"]),
         "username": str(user["username"]),
@@ -359,62 +459,53 @@ def add_team_member_by_username(
     }
 
 
+def _update_membership(
+    requester_user_id: int,
+    team_id: int,
+    target_user_id: int,
+    role: str | None,
+    expected_revision: int | None,
+) -> None:
+    with transaction() as db:
+        require_team_role(requester_user_id, team_id, "admin")
+        target = db.execute(
+            f"""SELECT m.role,{MEMBER_REVISION} AS revision FROM team_members m
+                WHERE m.team_id=? AND m.user_id=?""",
+            (team_id, target_user_id),
+        ).fetchone()
+        if expected_revision is not None and (not target or target["revision"] != expected_revision):
+            raise ValueError("该成员的权限或加入状态已变化，请刷新成员列表后再操作。")
+        if not target:
+            if role is None:
+                return
+            raise ValueError("没有找到这个团队成员。")
+        if target["role"] == "owner" or role == "owner":
+            raise ValueError("不能通过成员管理更改或移除团队所有者。")
+        if role == target["role"]:
+            return
+        if role is None:
+            db.execute("DELETE FROM team_members WHERE team_id=? AND user_id=?", (team_id, target_user_id))
+        else:
+            db.execute(
+                """UPDATE team_members SET role=?,updated_at=CURRENT_TIMESTAMP
+                   WHERE team_id=? AND user_id=?""",
+                (role, team_id, target_user_id),
+            )
+        _change(db, team_id, requester_user_id, target_user_id, target["role"], role)
+
+
 def update_team_member_role(
     requester_user_id: int,
     team_id: int,
     target_user_id: int,
     role: str,
+    *,
+    expected_revision: int | None = None,
 ) -> None:
-    """Change a member role."""
-    require_team_role(requester_user_id, team_id, "admin")
-    clean_role = normalize_role(role)
-    with transaction() as connection:
-        require_team_role(requester_user_id, team_id, "admin")
-        target = connection.execute(
-            """
-            SELECT role
-            FROM team_members
-            WHERE team_id = ? AND user_id = ?
-            """,
-            (int(team_id), int(target_user_id)),
-        ).fetchone()
-        if not target:
-            raise ValueError("没有找到这个团队成员。")
-        if str(target["role"]) == "owner":
-            raise ValueError("不能修改 owner 的角色。")
-        if clean_role == "owner":
-            raise ValueError("不能将成员改为 owner。")
-        connection.execute(
-            """
-            UPDATE team_members
-            SET role = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE team_id = ? AND user_id = ?
-            """,
-            (clean_role, int(team_id), int(target_user_id)),
-        )
+    _update_membership(requester_user_id, team_id, target_user_id, normalize_role(role), expected_revision)
 
 
-def remove_team_member(requester_user_id: int, team_id: int, target_user_id: int) -> None:
-    """Remove a non-owner member from a team."""
-    require_team_role(requester_user_id, team_id, "admin")
-    with transaction() as connection:
-        require_team_role(requester_user_id, team_id, "admin")
-        target = connection.execute(
-            """
-            SELECT role
-            FROM team_members
-            WHERE team_id = ? AND user_id = ?
-            """,
-            (int(team_id), int(target_user_id)),
-        ).fetchone()
-        if not target:
-            return
-        if str(target["role"]) == "owner":
-            raise ValueError("不能移除团队 owner。")
-        connection.execute(
-            """
-            DELETE FROM team_members
-            WHERE team_id = ? AND user_id = ?
-            """,
-            (int(team_id), int(target_user_id)),
-        )
+def remove_team_member(
+    requester_user_id: int, team_id: int, target_user_id: int, *, expected_revision: int | None = None
+) -> None:
+    _update_membership(requester_user_id, team_id, target_user_id, None, expected_revision)

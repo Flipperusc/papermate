@@ -2,7 +2,7 @@
 setlocal
 pushd "%~dp0" || exit /b 1
 if not exist ".venv312\Scripts\python.exe" (
-    echo PaperMate requires the Python 3.12 environment from README.md.
+    echo Run PaperMate-Setup.cmd first to install the reader with Python 3.12.
     popd
     pause
     exit /b 1

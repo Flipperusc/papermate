@@ -6,9 +6,10 @@ import time
 from typing import Any
 
 from config import settings
-from src.db import save_qa_log
+from src.db import save_qa_log, transaction
 from src.errors import AppError, ErrorCode
 from src.evaluation import EvaluationService
+from src.external_call import RequestInterrupted, before_request
 from src.llm_client import DEEPSEEK_CALL_FAILED_MESSAGE, LLMClient
 from src.logger import get_logger
 from src.retrieval.context_builder import build_context
@@ -39,6 +40,7 @@ def build_rag_prompt(question: str, context: str | list[dict[str, Any]]) -> str:
 6. 每个关键结论后面都要标注引用来源，格式为：[片段X]。
 7. 回答要适合本科生理解，必要时解释专业术语。
 8. 如果多个片段信息不一致，请指出“不确定”，不要强行合并。
+9. 标有“原文节选”的内容仅包含局部信息。表格保留原表头与相关行，不据此推断整张表格的范围、极值或行数。
 
 用户问题：
 {question}
@@ -120,7 +122,7 @@ class RAGPipeline:
 
             # Citations are derived from retrieved chunk metadata before the LLM
             # call; the model can reference [片段X] but does not invent sources.
-            context_text, citations = self._build_context(final_results)
+            context_text, citations = self._build_context(final_results, clean_question)
             retrieval_debug["context_chunks"] = len(citations)
             retrieval_debug["context_chars"] = len(context_text)
 
@@ -167,7 +169,7 @@ class RAGPipeline:
                 "retrieval_details": retrieval_debug,
                 "qa_id": qa_id,
             }
-        except PermissionError:
+        except (PermissionError, RequestInterrupted):
             raise
         except AppError:
             logger.exception("RAG answer failed with an application error. paper_id=%s", paper_id)
@@ -184,14 +186,16 @@ class RAGPipeline:
         """Backward-compatible placeholder method."""
         raise ValueError("RAGPipeline.answer requires a paper_id; use answer_question instead.")
 
-    def _build_context(self, final_results: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    def _build_context(
+        self, final_results: list[dict[str, Any]], question: str = ""
+    ) -> tuple[str, list[dict[str, Any]]]:
         """Build context with either an injected legacy builder or the new function."""
         if self.context_builder is not None and hasattr(self.context_builder, "build"):
             payload = self.context_builder.build(final_results)
             context_text = payload.get("prompt_context") or payload.get("context_text") or ""
             citations = payload.get("citations") or []
             return context_text, citations
-        return build_context(final_results, max_chars=self.context_max_chars)
+        return build_context(final_results, max_chars=self.context_max_chars, question=question)
 
     def _build_retrieval_debug(
         self,
@@ -255,15 +259,17 @@ class RAGPipeline:
         retrieval_details: dict[str, Any] | None = None,
     ) -> int | None:
         try:
-            return save_qa_log(
-                paper_id,
-                question,
-                answer,
-                user_id=user_id,
-                citations=citations,
-                retrieval_details=retrieval_details,
-            )
-        except PermissionError:
+            with transaction():
+                before_request()
+                return save_qa_log(
+                    paper_id,
+                    question,
+                    answer,
+                    user_id=user_id,
+                    citations=citations,
+                    retrieval_details=retrieval_details,
+                )
+        except (PermissionError, RequestInterrupted):
             raise
         except Exception:
             logger.exception("QA log save failed inside RAG pipeline. paper_id=%s", paper_id)

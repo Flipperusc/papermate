@@ -1,0 +1,4 @@
+-r requirements-local.txt
+
+# Q&A, translation, literature cards, reranking and visual descriptions.
+openai>=2.33.0,<3

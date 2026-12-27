@@ -9,3 +9,10 @@ Run `python scripts/verify_ui.py --browser msedge --output .verify/final-ui` onc
 - [Reading and private annotations](notebook.md)
 - [Card sharing and revocation](team.md)
 - [Optional loopback model, translation, feedback and moderation](model.md)
+- [Cross-paper review, private PDF annotations and exports](review.md)
+
+## Keyboard navigation and accessible names
+
+In a signed-in empty workspace, focus 跳到正文 and press Enter. The current heading receives focus. Check the visible PDF button and file input both describe the import. At 390 px open the sidebar with Enter, close it with Space and verify Tab skips the closed panel. In the reader, open 目录 with Enter and close with Escape. The actual buttons should expose their expanded state.
+
+Use the repository README to install the pinned test-only axe-core script, then run `python scripts/verify_accessibility.py --browser msedge --output .verify/accessibility`. Inspect `accessibility.json` for each viewport and distinguish rules requiring manual checks from automatically detected violations.

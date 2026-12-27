@@ -10,11 +10,51 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.evaluation import EvaluationService
+from src.evaluation import EvaluationService, matches_source
+from src.qa_records import decode_evidence, encode_evidence
 from src.retrieval.context_builder import build_context
+from src.retrieval.passages import PassageFocus
+
+
+def test_long_passages() -> None:
+    text = "Some context without the target. " * 1000 + "Marigold did not improve recall on the new set."
+    source = dict(text=text, chunk_id="anchor", page_num=12, chunk_index=1)
+    for size in (350, 1000, 9000, 60000):
+        context, refs = build_context([source], max_chars=size, question="What was the Marigold recall?")
+        assert len(context) <= size and len(refs) == 1
+        view = refs[0]["text_preview"]
+        assert "did not improve recall" in view and len(view) <= 300 and view in text and view in context
+        assert refs[0]["excerpted"] == ("原文节选" in context)
+        decoded = decode_evidence(*encode_evidence(refs, {}))["citations"][0]
+        assert matches_source(decoded, source)
+        assert not matches_source(decoded, dict(source, page_num=13))
+        assert not matches_source(decoded, dict(source, text="different wording"))
+        assert not matches_source(dict(decoded, page_num="第 11 页"), source)
+    assert build_context([source], max_chars=200, question="unrelated") == ("", [])
+    assert build_context([source], max_chars=10, question="Marigold") == ("", [])
+    header = "Table title: Evaluation\n| Dataset | F1 | recall |\n| --- | --- | --- |"
+    target = "| Marigold | 0.810 | 0.874 |"
+    table = header + "\n" + "| Distractor | 0.015 | 0.123 |\n" * 1200 + target
+    result, refs = build_context(
+        [dict(source, text=table, chunk_type="table")], max_chars=700, question="Marigold recall"
+    )
+    assert header in result and target in result and "Distractor" not in result
+    assert refs[0]["text_preview"] == target and refs[0]["excerpted"]
+    too_wide = table[:-1] + " | " * 1000
+    assert build_context(
+        [dict(source, text=too_wide, chunk_type="table")], max_chars=300, question="Marigold"
+    ) == ("", [])
+    focus = PassageFocus("表2 的测试结果")
+    near = "Table III describes the wrong set. " * 100 + "Table II. Values are estimates."
+    assert "Values are estimates" in focus.quote(near)
+    assert "未能复现" in PassageFocus("模型复现的结果").quote(
+        "没有相关内容。" * 200 + "结果表明模型未能复现。"
+    )
+    assert "4.16" in PassageFocus("loss").quote("Background. " * 70 + "The loss was 4.16. " + "Extra. " * 90)
 
 
 def main() -> None:
+    test_long_passages()
     chunks = [
         {
             "chunk_id": "chunk_A",

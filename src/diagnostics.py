@@ -5,12 +5,14 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 from dataclasses import asdict, dataclass, field
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
 from config import settings
 from src.db import init_db, read_only_db
 from src.embedding_client import OPENAI_COMPATIBLE_PROVIDERS, ZHIPU_PROVIDERS
+from src.job_profiles import matches_profile
 from src.library_search import index_status
 
 CHECK_OK = "ok"
@@ -22,6 +24,7 @@ REQUIRED_TABLES = {
     "users",
     "teams",
     "team_members",
+    "membership_changes",
     "projects",
     "papers",
     "chunks",
@@ -33,18 +36,119 @@ REQUIRED_TABLES = {
     "jobs",
     "reading_state",
     "reading_tags",
+    "saved_searches",
+    "research_topics",
+    "pdf_annotations",
+    "topic_sources",
+    "reading_drafts",
+    "reading_history",
+    "reading_excerpts",
     "reader_preferences",
     "worker_presence",
     "pending_vector_deletes",
+    "vector_snapshots",
+    "paper_trash",
+    "paper_moves",
 }
 REQUIRED_COLUMNS = {
-    "users": {"session_version", "login_failures", "locked_until"},
-    "worker_presence": {"lane", "instance_id", "last_seen"},
+    "membership_changes": {
+        "change_id",
+        "team_id",
+        "actor_id",
+        "member_id",
+        "old_role",
+        "new_role",
+        "stopped_jobs",
+        "stopped_ids_json",
+        "created_at",
+    },
+    "literature_cards": {
+        "team_id",
+        "project_id",
+        "publication_type",
+        "venue",
+        "volume",
+        "issue",
+        "pages",
+        "doi",
+        "revision",
+    },
+    "vector_snapshots": {
+        "snapshot_id",
+        "collection_name",
+        "paper_id",
+        "job_id",
+        "worker_id",
+        "attempt",
+        "published",
+        "next_try_at",
+    },
+    "paper_moves": {"move_id", "paper_id", "team_id", "source_id", "target_id", "moved_by", "moved_at"},
+    "paper_trash": {"trash_id", "paper_id", "removed_by", "removed_at"},
+    "users": {"session_version", "login_failures", "locked_until", "review_failures", "review_locked_until"},
+    "worker_presence": {"processing_profile", "lane", "instance_id", "last_seen"},
     "reader_preferences": {"user_id", "size", "family", "tone", "alignment"},
+    "reading_drafts": {
+        "user_id",
+        "paper_id",
+        "revision",
+        "draft_id",
+        "version",
+        "notes",
+        "stage",
+        "tags_json",
+        "updated_at",
+    },
+    "reading_history": {"user_id", "paper_id", "revision", "notes", "stage", "tags_json", "updated_at"},
+    "reading_excerpts": {
+        "user_id",
+        "paper_id",
+        "excerpt_id",
+        "chunk_id",
+        "page_num",
+        "section_title",
+        "revision",
+        "quote",
+        "annotation",
+    },
+    "pdf_annotations": {"user_id", "paper_id", "annotation_id", "page_num", "note", "phrase", "revision"},
+    "research_topics": {
+        "user_id",
+        "project_id",
+        "topic_id",
+        "title",
+        "question",
+        "notes",
+        "synthesis",
+        "synthesis_key",
+        "revision",
+        "next_number",
+    },
+    "topic_sources": {"topic_id", "number", "excerpt_id"},
+    "saved_searches": {"user_id", "project_id", "search_id", "name", "name_key", "criteria_json"},
     "reading_tags": {"user_id", "paper_id", "tag_key", "label", "position"},
-    "qa_logs": {"qa_log_id", "user_id", "team_id", "paper_id", "citations_json", "retrieval_json"},
+    "qa_logs": {
+        "qa_log_id",
+        "user_id",
+        "team_id",
+        "project_id",
+        "paper_id",
+        "citations_json",
+        "retrieval_json",
+        "starred",
+        "history_hidden_at",
+    },
     "bad_cases": {"feedback_id", "status", "solution"},
-    "reading_state": {"user_id", "paper_id", "notes", "revision", "stage", "favorite", "pdf_bookmark"},
+    "reading_state": {
+        "user_id",
+        "paper_id",
+        "notes",
+        "revision",
+        "stage",
+        "favorite",
+        "pdf_bookmark",
+        "notes_saved_at",
+    },
     "papers": {
         "paper_id",
         "owner_user_id",
@@ -54,6 +158,7 @@ REQUIRED_COLUMNS = {
         "parse_status",
         "index_status",
         "index_channels",
+        "library_revision",
         "translation_status",
         "markdown_path",
         "translated_markdown_path",
@@ -78,6 +183,8 @@ REQUIRED_COLUMNS = {
         "team_id",
         "project_id",
         "user_id",
+        "processing_profile",
+        "status_revision",
         "payload_json",
         "result_json",
         "error_message",
@@ -98,6 +205,14 @@ REQUIRED_INDEXES = {
     "idx_jobs_type_status_next_run",
     "idx_jobs_running_lease",
     "idx_reading_tags",
+    "idx_published_vectors",
+    "idx_vector_pending",
+    "idx_vector_job",
+    "idx_paper_moves",
+    "idx_team_moves",
+    "idx_reading_drafts",
+    "idx_excerpts_reader",
+    "idx_excerpts_paper",
     "idx_qa_history",
 }
 
@@ -192,16 +307,34 @@ def check_directory_writable(label: str, path: Path) -> DiagnosticCheck:
     )
 
 
-def check_configuration() -> list[DiagnosticCheck]:
-    """Validate config shape while redacting all secret values."""
+FULL_INSTALL = "python -m pip install -c requirements.lock -r requirements.txt"
+
+
+def missing_model_packages() -> list[str]:
+    """Probe installed packages without loading either SDK on the local reading path."""
+    if settings.offline:
+        return []
+    needs = []
+    if (
+        settings.deepseek_api_key
+        or (settings.vlm_enabled and settings.vlm_api_key and settings.pdf_parse_provider == "mineru")
+        or (settings.embedding_api_key and settings.embedding_provider.lower() in OPENAI_COMPATIBLE_PROVIDERS)
+    ):
+        needs.append("openai")
+    if settings.embedding_api_key:
+        needs.append("chromadb")
+    return [name for name in needs if not find_spec(name)]
+
+
+def model_install_command() -> str:
+    """Install Chroma only for instances that have configured vector processing."""
+    if settings.embedding_api_key:
+        return FULL_INSTALL
+    return "python -m pip install -c requirements.lock -r requirements-models.txt"
+
+
+def _embedding_checks() -> list[DiagnosticCheck]:
     checks = [
-        credential_check(
-            "config:deepseek_api_key",
-            "DEEPSEEK_API_KEY",
-            bool(settings.deepseek_api_key),
-            "DeepSeek key is configured",
-            "DEEPSEEK_API_KEY is missing; Q&A, translation, rerank, and card generation will fail",
-        ),
         credential_check(
             "config:embedding_api_key",
             "EMBEDDING_API_KEY",
@@ -210,41 +343,6 @@ def check_configuration() -> list[DiagnosticCheck]:
             "EMBEDDING_API_KEY is missing; vector indexing will fail",
         ),
     ]
-
-    pdf_provider = str(settings.pdf_parse_provider or "").lower()
-    if pdf_provider not in SUPPORTED_PDF_PROVIDERS:
-        checks.append(
-            DiagnosticCheck(
-                name="config:pdf_parse_provider",
-                status=CHECK_ERROR,
-                message="unsupported PDF_PARSE_PROVIDER",
-                details={
-                    "provider": pdf_provider,
-                    "supported": sorted(SUPPORTED_PDF_PROVIDERS),
-                },
-            )
-        )
-    else:
-        checks.append(
-            DiagnosticCheck(
-                name="config:pdf_parse_provider",
-                status=CHECK_OK,
-                message="PDF parser provider is supported",
-                details={"provider": pdf_provider},
-            )
-        )
-
-    if pdf_provider == "mineru":
-        checks.append(
-            credential_check(
-                "config:mineru_api_token",
-                "MINERU_API_TOKEN",
-                bool(settings.mineru_api_token),
-                "MinerU token is configured",
-                "MINERU_API_TOKEN is missing while PDF_PARSE_PROVIDER=mineru",
-            )
-        )
-
     embedding_provider = str(settings.embedding_provider or "").lower().replace("-", "_")
     supported_embedding_providers = sorted(ZHIPU_PROVIDERS | OPENAI_COMPATIBLE_PROVIDERS)
     if embedding_provider not in (ZHIPU_PROVIDERS | OPENAI_COMPATIBLE_PROVIDERS):
@@ -295,7 +393,77 @@ def check_configuration() -> list[DiagnosticCheck]:
             )
         )
 
-    if settings.vlm_enabled:
+    return checks
+
+
+def check_configuration() -> list[DiagnosticCheck]:
+    """Validate config shape while redacting all secret values."""
+    checks = [
+        credential_check(
+            "config:deepseek_api_key",
+            "DEEPSEEK_API_KEY",
+            bool(settings.deepseek_api_key),
+            "DeepSeek key is configured",
+            "DEEPSEEK_API_KEY is missing; Q&A, translation, rerank, and card generation will fail",
+        ),
+    ]
+
+    if missing := missing_model_packages():
+        checks.append(
+            DiagnosticCheck(
+                name="config:runtime_packages",
+                status=CHECK_WARNING,
+                message="Missing packages for configured services. Install the indicated dependencies and restart the app and worker.",
+                details={"missing": missing, "command": model_install_command()},
+            )
+        )
+
+    pdf_provider = str(settings.pdf_parse_provider or "").lower()
+    if pdf_provider not in SUPPORTED_PDF_PROVIDERS:
+        checks.append(
+            DiagnosticCheck(
+                name="config:pdf_parse_provider",
+                status=CHECK_ERROR,
+                message="unsupported PDF_PARSE_PROVIDER",
+                details={
+                    "provider": pdf_provider,
+                    "supported": sorted(SUPPORTED_PDF_PROVIDERS),
+                },
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                name="config:pdf_parse_provider",
+                status=CHECK_OK,
+                message="PDF parser provider is supported",
+                details={"provider": pdf_provider},
+            )
+        )
+
+    if pdf_provider == "mineru":
+        checks.append(
+            credential_check(
+                "config:mineru_api_token",
+                "MINERU_API_TOKEN",
+                bool(settings.mineru_api_token),
+                "MinerU token is configured",
+                "MINERU_API_TOKEN is missing while PDF_PARSE_PROVIDER=mineru",
+            )
+        )
+
+    if settings.embedding_enabled and not settings.offline:
+        checks.extend(_embedding_checks())
+    elif not settings.offline:
+        checks.append(
+            DiagnosticCheck(
+                name="config:embedding_enabled",
+                status=CHECK_OK,
+                message="Vector retrieval disabled. Using keyword retrieval.",
+            )
+        )
+
+    if settings.vlm_enabled and pdf_provider == "mineru":
         checks.append(
             credential_check(
                 "config:vlm_api_key",
@@ -316,11 +484,7 @@ def check_configuration() -> list[DiagnosticCheck]:
         )
 
     if settings.offline:
-        checks = [
-            c
-            for c in checks
-            if c.name not in {"config:deepseek_api_key", "config:embedding_api_key", "config:vlm_api_key"}
-        ]
+        checks = [c for c in checks if c.name not in {"config:deepseek_api_key", "config:vlm_api_key"}]
         checks.append(
             DiagnosticCheck(name="config:offline", status=CHECK_OK, message="External providers disabled")
         )
@@ -425,6 +589,16 @@ def check_sqlite_database(*, initialize_database: bool = True) -> list[Diagnosti
                 )
             )
 
+            live = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='view' AND name='live_papers'"
+            ).fetchone()
+            checks.append(
+                DiagnosticCheck(
+                    name="sqlite:live_papers",
+                    status=CHECK_OK if live else CHECK_ERROR,
+                    message="active paper view is present" if live else "active paper view is missing",
+                )
+            )
             for table_name, required_columns in REQUIRED_COLUMNS.items():
                 if table_name not in table_names:
                     continue
@@ -578,6 +752,13 @@ def check_queue_state() -> list[DiagnosticCheck]:
                     """
                 ).fetchone()[0]
             )
+            incompatible = sum(
+                count
+                for kind, profile, count in connection.execute(
+                    "SELECT job_type,processing_profile,COUNT(*) FROM jobs WHERE status='queued' GROUP BY job_type,processing_profile"
+                )
+                if not matches_profile(kind, profile)
+            )
             scheduled_retry = int(
                 connection.execute(
                     """
@@ -601,10 +782,12 @@ def check_queue_state() -> list[DiagnosticCheck]:
         return [
             DiagnosticCheck(
                 name="jobs:queue_state",
-                status=CHECK_WARNING if expired_running else CHECK_OK,
+                status=CHECK_WARNING if expired_running or incompatible else CHECK_OK,
                 message=(
                     "queue has expired running jobs that can be recovered"
                     if expired_running
+                    else "some queued jobs require a different service configuration"
+                    if incompatible
                     else "queue state is readable"
                 ),
                 details={
@@ -612,6 +795,7 @@ def check_queue_state() -> list[DiagnosticCheck]:
                     "active_by_type": active_by_type,
                     "expired_running_count": expired_running,
                     "scheduled_retry_count": scheduled_retry,
+                    "different_profile_count": incompatible,
                 },
             )
         ]

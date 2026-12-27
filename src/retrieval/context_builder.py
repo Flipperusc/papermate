@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from src.retrieval.passages import PassageFocus
+
 UNKNOWN_PAGE = "未知页"
 UNKNOWN_SECTION = "未知章节"
 
@@ -11,12 +13,14 @@ UNKNOWN_SECTION = "未知章节"
 def build_context(
     chunks: list[dict],
     max_chars: int = 9000,
+    *,
+    question: str = "",
 ) -> tuple[str, list[dict]]:
     """Convert final retrieval chunks into prompt context and citations.
 
-    Core chunks are kept before expanded neighbors. The function only includes
-    complete snippets; neighbor chunks are skipped first when the budget is
-    tight, so they never displace core retrieval hits.
+    Core chunks precede optional neighbors. An oversized core passage may
+    contribute a clearly labelled, query-matched excerpt. Source previews
+    are always verbatim and refer to material actually given to the model.
     """
     if not chunks or max_chars <= 0:
         return "", []
@@ -24,6 +28,7 @@ def build_context(
     context_parts: list[str] = []
     citations: list[dict[str, Any]] = []
     current_len = 0
+    focus = PassageFocus(question)
 
     included: set[str] = set()
     # A very large table should not consume the budget or prevent later,
@@ -43,11 +48,24 @@ def build_context(
                 continue
             neighbor_note = f" | 邻近扩展={parent}" if parent else " | 邻近扩展=true"
 
-        snippet = (
-            f"[片段{citation_id} | chunk_id={chunk_id} | 页码={page_label} | 章节={section_title}{neighbor_note}]\n"
-            f"{text}"
-        )
-        candidate = snippet if not context_parts else f"\n\n---\n\n{snippet}"
+        label = f"[片段{citation_id} | chunk_id={chunk_id} | 页码={page_label} | 章节={section_title}{neighbor_note}"
+        prefix = "\n\n---\n\n" if context_parts else ""
+        room = max_chars - current_len - len(label) - len(prefix) - 2
+        limit = room
+        excerpt_label = " | 原文节选"
+        if len(text) > room and (not question or expanded_neighbor):
+            continue
+        if question and not expanded_neighbor and (len(text) > room or len(text) > max(2400, max_chars // 3)):
+            limit = min(2000, room - len(excerpt_label))
+        passage = focus.select(text, str(chunk.get("chunk_type") or "text"), limit)
+        if not passage and len(text) <= room:
+            passage = focus.select(text, "", room)
+        if not passage:
+            continue
+        if passage.abridged:
+            label += excerpt_label
+        snippet = f"{label}]\n{passage.text}"
+        candidate = prefix + snippet
         if current_len + len(candidate) > max_chars:
             continue
 
@@ -66,7 +84,8 @@ def build_context(
                 "chunk_type": chunk.get("chunk_type", "text"),
                 "images_json": chunk.get("images_json", "[]"),
                 "tables_json": chunk.get("tables_json", "[]"),
-                "text_preview": text[:300],
+                "text_preview": passage.quote,
+                "excerpted": passage.abridged,
                 "rrf_score": chunk.get("rrf_score"),
                 "rerank_score": chunk.get("rerank_score"),
                 "final_score": chunk.get("final_score"),

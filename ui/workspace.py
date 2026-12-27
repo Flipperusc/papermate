@@ -9,11 +9,14 @@ import streamlit as st
 
 from config import settings
 from src.application import paper_workflow
+from src.document_assets import download_pdf
 from src.errors import AppError
 from src.job_service import online_job_types, paper_task_states
 from src.logger import get_logger
 from src.paper_service import format_file_size, get_accessible_paper
+from src.pdf_integrity import pdf_issue
 from src.reading_service import reading_state, set_favorite
+from ui.cards import render_card_composer
 from ui.common import (
     ACTIVE,
     Workspace,
@@ -28,7 +31,11 @@ from ui.common import (
 )
 from ui.jobs import job_progress, processing_state, watch_paper
 from ui.library import recent_papers
+from ui.notes import render_notes
+from ui.original import render_recovery
+from ui.passages import open_passages
 from ui.reader import render_pdf_viewer, render_reader
+from ui.return_path import return_button
 from ui.shell import worker_notice
 from ui.study import render_study_tools
 
@@ -99,6 +106,38 @@ def _import_files(ctx: Workspace, files: list[Any], include_images: bool) -> Non
     st.rerun()
 
 
+def _examples(ctx: Workspace) -> None:
+    from src.example_paper import REPLICATION, sample_pdf
+
+    st.caption("临时资料库会在停止后清除。用虚构论文试读，或对比两组 Marigold 实验的样本量和召回率。")
+    with st.container(horizontal=True, gap="small"):
+        single = st.button("导入示例论文", icon=":material/auto_stories:")
+        pair = st.button("对比两篇示例", icon=":material/compare_arrows:")
+    if not single and not pair:
+        return
+    with handle_errors("导入示例论文"):
+
+        def save(name: str, content: bytes) -> str:
+            result = paper_workflow.save_uploaded_pdf_to_library(
+                file_name=name,
+                file_bytes=content,
+                user_id=ctx.user_id,
+                team_id=ctx.team_id,
+                project_id=ctx.project_id,
+                include_images=True,
+            )
+            return result["paper"]["paper_id"]
+
+        first = save("PaperMate 示例论文.pdf", sample_pdf(illustrated=True))
+        if single:
+            open_paper(ctx, first)
+        other = save(
+            "PaperMate 复现实验.pdf",
+            sample_pdf("Retrieval on a larger test set", illustrated=True, study=REPLICATION),
+        )
+        open_passages(ctx, "Marigold | recall", waiting_for=[first, other])
+
+
 def _home(ctx: Workspace) -> None:
     heading("论文工作台", f"{ctx.team_name}  /  {ctx.project_name}")
     for error in st.session_state.pop("import_errors", []):
@@ -107,22 +146,7 @@ def _home(ctx: Workspace) -> None:
         with st.container(key="pm_drop", gap="small"):
             section("导入论文", f"支持多选 · 单篇上限 {settings.max_upload_mb} MB")
             if settings.preview:
-                st.caption(
-                    "这是独立的临时资料库，停止后会清除。示例论文的数据为虚构，可搜索 Marigold 核对第 2 页插图。"
-                )
-                if st.button("导入示例论文", icon=":material/auto_stories:"):
-                    from src.example_paper import sample_pdf
-
-                    with handle_errors("导入示例论文"):
-                        result = paper_workflow.save_uploaded_pdf_to_library(
-                            file_name="PaperMate 示例论文.pdf",
-                            file_bytes=sample_pdf(illustrated=True),
-                            user_id=ctx.user_id,
-                            team_id=ctx.team_id,
-                            project_id=ctx.project_id,
-                            include_images=True,
-                        )
-                        open_paper(ctx, result["paper"]["paper_id"])
+                _examples(ctx)
             figures = _figure_choice(f"import_figures_{ctx.scope}")
             st.caption(_privacy_hint())
             files = st.file_uploader(
@@ -180,10 +204,61 @@ def _processing_panel(ctx: Workspace, paper: dict[str, Any]) -> None:
                 with handle_errors("提交解析"):
                     paper_workflow.queue_upload_processing_pipeline(paper, user_id=ctx.user_id)
                     refresh("已提交解析和索引任务。")
-        preview = st.expander("先查看 PDF 原件", on_change="rerun")
-        if preview.open:
-            with preview:
-                render_pdf_viewer(paper)
+
+
+def _open_original(pid: str) -> None:
+    # Switch before rendering. Otherwise the first page turn removes the
+    # introduction and moves the entire reader while its controls are live.
+    if st.session_state.get("active_paper_id") == pid:
+        st.session_state["original_reader"] = pid
+
+
+def _original_reader(ctx: Workspace, paper: dict[str, Any], *, ready: bool) -> None:
+    """Keep the original usable while the worker is offline or OCR is unavailable."""
+    pid = paper["paper_id"]
+    show_notes = st.session_state.pop("show_notes", None) == pid
+    if show_notes:
+        st.session_state["original_reader"] = pid
+        st.session_state[f"raw_tools_{pid}"] = "笔记"
+    opened = st.session_state.get("original_reader") == pid
+    issue = pdf_issue(paper, cached=True)
+    if issue and not opened:
+        render_recovery(ctx, paper, issue)
+        return
+    if not opened:
+        st.caption("无需等待解析。可以先阅读 PDF、加书签、写私人笔记或手工建卡。")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        if not opened:
+            st.button("直接阅读 PDF", icon=":material/auto_stories:", on_click=_open_original, args=(pid,))
+        if ready and st.button("打开解析正文", type="primary", icon=":material/article:"):
+            st.session_state.pop("original_reader", None)
+            st.session_state["show_notes"] = pid
+            st.rerun()
+        if not issue:
+            st.download_button(
+                "下载 PDF 原件",
+                ctx.download(download_pdf, ctx.user_id, pid),
+                file_name=paper["file_name"],
+                mime="application/pdf",
+                on_click="ignore",
+                icon=":material/download:",
+            )
+    if not opened:
+        return
+    if st.session_state.pop("reset_notes", None) == pid or show_notes:
+        st.session_state.pop(f"version_{pid}", None)
+    with st.container(key="pm_reading_grid"):
+        left, right = st.columns([1.6, 1], gap="medium")
+        with left:
+            render_pdf_viewer(paper, ctx)
+        with right, st.container(key="pm_tools"):
+            notes, cards = st.tabs(["笔记", "卡片"], key=f"raw_tools_{pid}", on_change="rerun")
+            if notes.open:
+                with notes:
+                    render_notes(ctx, paper)
+            if cards.open:
+                with cards:
+                    render_card_composer(ctx, paper)
 
 
 def _file_tools(ctx: Workspace, paper: dict[str, Any], document: dict[str, Any]) -> None:
@@ -203,6 +278,11 @@ def _file_tools(ctx: Workspace, paper: dict[str, Any], document: dict[str, Any])
                 title for field, title in (("vector", "向量"), ("bm25", "关键词")) if field in available
             ]
             st.caption("可用检索通道 · " + "、".join(channels))
+        issue = pdf_issue(paper, cached=True)
+        if issue:
+            st.caption("原件未通过核验。请切换到 PDF 阅读模式补回原件，现有正文仍可使用。")
+        elif paper.get("file_sha256"):
+            st.caption("原件与上传记录一致 · 已核对 SHA-256")
         if not ctx.editable:
             return
         busy = any(paper[field] in ACTIVE for field in ("parse_status", "index_status", "translation_status"))
@@ -213,7 +293,7 @@ def _file_tools(ctx: Workspace, paper: dict[str, Any], document: dict[str, Any])
         st.caption("重新解析成功后会替换正文、清除旧译文的关联并自动重建索引。个人笔记和卡片会保留。")
         figures = _figure_choice(f"reparse_figures_{pid}", default=bool(document.get("images")))
         st.caption(_privacy_hint())
-        if st.button("重新解析论文", disabled=busy, icon=":material/document_scanner:"):
+        if st.button("重新解析论文", disabled=busy or bool(issue), icon=":material/document_scanner:"):
             with handle_errors("提交解析"):
                 paper_workflow.queue_paper_parse(
                     pid, user_id=ctx.user_id, include_images=figures, auto_index=True
@@ -235,8 +315,23 @@ def _open_document(ctx: Workspace, paper: dict[str, Any]) -> None:
     if paper["pdf_bookmark"]:
         info.append(f"PDF 书签 · 第 {paper['pdf_bookmark']} 页")
     with st.container(horizontal=True, gap="xsmall", vertical_alignment="center"):
-        if st.button("工作台", icon=":material/arrow_back:", type="tertiary", key="return_workspace"):
-            for key in ("active_paper_id", "document", "reader_html", "pdf_render", "source_request"):
+        return_button(ctx, pid)
+        if st.button(
+            "工作台",
+            icon=":material/home:" if st.session_state.get("reader_origin") else ":material/arrow_back:",
+            type="tertiary",
+            key="return_workspace",
+        ):
+            for key in (
+                "active_paper_id",
+                "document",
+                "reader_html",
+                "pdf_render",
+                "source_request",
+                "pdf_request",
+                "show_notes",
+                "original_reader",
+            ):
                 st.session_state.pop(key, None)
             st.rerun()
         if st.button(
@@ -250,13 +345,19 @@ def _open_document(ctx: Workspace, paper: dict[str, Any]) -> None:
             go("任务中心")
     heading(paper["file_name"], "  ·  ".join(str(item) for item in info if item))
     _processing_panel(ctx, paper)
-    if paper["parse_status"] != "succeeded" and not (
+    ready = paper["parse_status"] == "succeeded" or bool(
         paper["parse_status"] in ACTIVE and paper.get("markdown_path")
-    ):
+    )
+    if not ready or st.session_state.get("original_reader") == pid:
+        pdf = st.session_state.pop("pdf_request", None)
+        if pdf and pdf[0] == pid:
+            _open_original(pid)
+            st.session_state[f"pdf_page_{pid}"] = pdf[1]
+        _original_reader(ctx, paper, ready=ready)
         return
     document = paper_content(paper)
     key = f"layout_{pid}"
-    if st.session_state.get("source_request"):
+    if st.session_state.get("source_request") or st.session_state.get("pdf_request"):
         st.session_state[key] = "阅读与工具"
     mode = st.segmented_control(
         "工作台布局",
@@ -290,7 +391,16 @@ def render_workspace(ctx: Workspace) -> None:
         if paper and paper["team_id"] == ctx.team_id and paper["project_id"] in {None, ctx.project_id}:
             _open_document(ctx, paper)
             return
-        for key in ("active_paper_id", "document", "reader_html", "pdf_render", "source_request"):
+        for key in (
+            "active_paper_id",
+            "document",
+            "reader_html",
+            "pdf_render",
+            "source_request",
+            "pdf_request",
+            "show_notes",
+            "original_reader",
+        ):
             st.session_state.pop(key, None)
         st.warning("原论文已移除或无法在当前项目中访问。")
     _home(ctx)

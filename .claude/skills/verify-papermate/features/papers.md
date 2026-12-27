@@ -14,6 +14,10 @@ Choose a PDF under 论文工作台. Use 论文库 → 搜索正文, then open a 
 
 Preconditions: the signed-in owner has a project and all worker lanes are online.
 
+**Download the starter PDF**
+
+On an empty regular workspace, click 下载示例 PDF. Verify that the download contains Marigold and 91 percent on page 2. No paper should exist yet. Use those bytes for the first upload. In temporary preview mode use 导入示例论文 instead.
+
 **Import**
 
 `self.page.locator('input[type="file"]').set_input_files({"name": PAPER, "mimeType": "application/pdf", "buffer": sample_pdf(illustrated=True)})`
@@ -30,7 +34,11 @@ Searching for marigold produces a page 2 excerpt and the article highlights Mari
 
 `self.page.keyboard.press("Escape")`
 
-When the confirmation dialog is open the first time, all 13 papers remain. Explicit confirmation on the second attempt removes only Report 05.pdf.
+When the confirmation dialog is open the first time, all 13 papers remain. Confirm removal on the second attempt and check the recycle bin. Restore Report 05.pdf to the original project and confirm only the trash entry disappears. Remove it again. Only permanent deletion with the administrator checkbox selected should reduce the paper count to 12.
+
+**Correct a project assignment**
+
+Move Report 06.pdf to 另一组资料. Check the sidebar and the project foreign key, rename that project, then return the PDF to 默认项目 using the most recent move. The move log must retain both entries.
 
 ## Gotchas
 

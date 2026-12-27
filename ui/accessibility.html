@@ -1,0 +1,160 @@
+<!-- Static Streamlit widget adjustments. This file is never templated with application data. -->
+<span hidden></span>
+<script>
+(() => {
+  const key = Symbol.for("papermate.accessibility");
+  if (window[key]) {
+    window[key]();
+    return;
+  }
+  const find = (name, root = document) => root.querySelector('[data-testid="' + name + '"]');
+  const set = (node, name, value) => {
+    if (node && node.getAttribute(name) !== value) node.setAttribute(name, value);
+  };
+  const skip = document.createElement("a");
+  skip.className = "pm-skip";
+  skip.textContent = "跳到正文";
+  skip.addEventListener("click", event => {
+    const main = find("stMain");
+    if (!main) return;
+    event.preventDefault();
+    const heading = main.querySelector(".pm-heading h1, .pm-intro h1") || main;
+    set(heading, "tabindex", "-1");
+    heading.focus({preventScroll: true});
+    main.scrollTop = 0;
+  });
+  document.body.prepend(skip);
+  document.documentElement.lang = "zh-CN";
+
+  // The framework places expanded state on containers. Mirror each change
+  // on the control that actually opens or closes its panel.
+  let focusTarget = null;
+  document.addEventListener("click", event => {
+    if (event.detail !== 0 || !(event.target instanceof Element)) return;
+    if (event.target.closest('[data-testid="stExpandSidebarButton"]')) focusTarget = "collapse";
+    else if (event.target.closest('[data-testid="stSidebarCollapseButton"]')) focusTarget = "expand";
+    else focusTarget = null;
+  }, true);
+
+  function sidebar() {
+    const region = find("stSidebar");
+    const panel = find("stSidebarContent");
+    if (!region || !panel) return;
+    const expand = find("stExpandSidebarButton");
+    const collapse = find("stSidebarCollapseButton")?.querySelector("button");
+    if (region.hasAttribute("aria-expanded")) {
+      panel.dataset.pmExpanded = region.getAttribute("aria-expanded");
+      region.removeAttribute("aria-expanded");
+    }
+    const expanded = panel.dataset.pmExpanded !== "false";
+    panel.id ||= "pm-sidebar";
+    set(region, "aria-label", "论文工作区");
+    set(expand, "aria-label", "展开侧栏");
+    set(collapse, "aria-label", "收起侧栏");
+    for (const control of [expand, collapse]) {
+      set(control, "aria-controls", panel.id);
+      set(control, "aria-expanded", String(expanded));
+    }
+    panel.inert = !expanded && !panel.contains(expand);
+    const nav = panel.querySelector(".st-key-pm_nav");
+    if (nav) {
+      set(nav, "role", "navigation");
+      set(nav, "aria-label", "项目导航");
+      for (const button of nav.querySelectorAll("button")) {
+        if (button.getAttribute("kind") === "secondary") set(button, "aria-current", "page");
+        else button.removeAttribute("aria-current");
+      }
+    }
+    const next = expanded && focusTarget === "collapse" ? collapse
+      : !expanded && focusTarget === "expand" ? expand : null;
+    if (next) {
+      next.focus({preventScroll: true});
+      focusTarget = null;
+    }
+  }
+
+  // Bind jumps to the article that requested them. Streamlit can keep an
+  // older article on screen until the next one finishes rendering.
+  const shown = new WeakMap();
+  function revealSource(article) {
+    const {pmSource: id, pmJump: ticket} = article.dataset;
+    if (!ticket || shown.get(article) === ticket || !/^pm-source-[a-zA-Z0-9_-]+$/.test(id)) return;
+    const anchor = article.querySelector("#" + id);
+    if (!anchor) return;
+    shown.set(article, ticket);
+    const block = anchor.closest("p,li,td,pre,h1,h2,h3,h4,blockquote");
+    const line = block && !block.textContent.trim() ? block.nextElementSibling : block;
+    article.querySelectorAll(".pm-highlight").forEach(el => el.classList.remove("pm-highlight"));
+    const target = line || anchor;
+    target.classList.add("pm-highlight");
+    set(target, "tabindex", "-1");
+    target.focus({preventScroll: true});
+    target.scrollIntoView({block: "center", behavior: "instant"});
+  }
+
+  function sync() {
+    const main = find("stMain");
+    if (main) {
+      main.id ||= "pm-main";
+      set(main, "role", "main");
+      set(skip, "href", "#" + main.id);
+    }
+    sidebar();
+    document.querySelectorAll("article.pm-article[data-pm-source]").forEach(revealSource);
+    for (const zone of document.querySelectorAll('[data-testid="stFileUploaderDropzone"]')) {
+      const name = zone.getAttribute("aria-label") || "选择 PDF";
+      set(find("stFileUploaderDropzoneInput", zone), "aria-label", name);
+      const button = zone.querySelector("button");
+      if (button && zone.getAttribute("role") === "presentation") {
+        set(zone, "role", "group");
+        // Keyboard users should reach the real button once, not its enclosing drop area too.
+        set(zone, "tabindex", "-1");
+      }
+      const caption = button?.querySelector("p")?.firstChild;
+      // Keep the visual caption, accessible name and speech command in the same language.
+      if (caption?.nodeType === Node.TEXT_NODE && /^(upload|browse files)$/i.test(caption.data.trim())) {
+        caption.data = name.split("，")[0];
+      }
+      set(button?.querySelector('[data-testid="stIconMaterial"]'), "aria-hidden", "true");
+      set(button, "aria-label", name);
+    }
+    for (const button of document.querySelectorAll('[data-testid="stPopoverButton"]')) {
+      const wrapper = button.parentElement;
+      if (wrapper?.tagName === "DIV" && wrapper.hasAttribute("aria-expanded")) {
+        set(button, "aria-expanded", wrapper.getAttribute("aria-expanded"));
+        wrapper.removeAttribute("aria-expanded");
+        wrapper.removeAttribute("aria-haspopup");
+      }
+    }
+  }
+  let pending = false;
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => {
+      pending = false;
+      sync();
+    });
+  }
+  // Streamlit replaces widget subtrees during reruns. Ignore text updates,
+  // styles and our own changes to prevent recursive work while reading.
+  const observer = new MutationObserver(records => {
+    for (const record of records) {
+      if (record.type === "attributes") {
+        if (record.attributeName !== "aria-expanded" || record.target.hasAttribute("aria-expanded")) {
+          schedule();
+          return;
+        }
+      } else if (Array.from(record.addedNodes).some(node => node.nodeType === 1)) {
+        schedule();
+        return;
+      }
+    }
+  });
+  observer.observe(document.body, {
+    subtree: true, childList: true, attributes: true, attributeFilter: ["aria-expanded", "kind", "data-pm-jump"]
+  });
+  window[key] = schedule;
+  sync();
+})();
+</script>

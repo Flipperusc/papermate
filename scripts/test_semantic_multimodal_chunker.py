@@ -14,9 +14,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from config import settings
 from src.chunker import chunk_pages
 from src.db import get_paper_chunks, init_db, save_paper_and_chunks
+from src.errors import LeaseLostError
 from src.pdf_parser import elements_from_content_list
 from src.retrieval.bm25_store import BM25Store
-from src.vector_store import VectorStore, safe_chroma_collection_name
+from src.vector_store import SNAPSHOT_BATCH, VectorStore, safe_chroma_collection_name
 
 
 class FakeEmbeddingClient:
@@ -78,6 +79,7 @@ def main() -> None:
     test_embedding_failure()
     test_multimodal_chain_metadata_roundtrip()
     test_safe_chroma_collection_name_after_truncation()
+    test_snapshot_batches()
     print("semantic multimodal chunker tests passed")
 
 
@@ -163,7 +165,8 @@ def test_image_binding_falls_back_when_vlm_fails() -> None:
     assert "metadata-only image" in chunks[0]["text"]
     assert "Architecture diagram" in chunks[0]["text"]
     assert image["vlm_description"].startswith("metadata-only image")
-    assert "Image file not found" in image["vlm_error"]
+    assert image["vlm_error"] == "RuntimeError"
+    assert "Image file not found" not in str(chunks)
 
 
 def test_images_are_skipped_by_default() -> None:
@@ -250,7 +253,8 @@ def test_vlm_failure_fuse_skips_remaining_images() -> None:
         )
         images = chunk_images(chunks)
         assert client.calls == 1
-        assert "temporary VLM outage" in images[0]["vlm_error"]
+        assert images[0]["vlm_error"] == "RuntimeError"
+        assert "temporary VLM outage" not in str(chunks)
         assert images[1]["vlm_skipped"] == "failure_fuse"
         assert images[2]["vlm_skipped"] == "failure_fuse"
     finally:
@@ -455,6 +459,56 @@ class FakeCollection:
         assert len(ids) == len(documents) == len(embeddings) == len(metadatas)
         self.documents = documents
         self.metadatas = metadatas
+
+
+def test_snapshot_batches() -> None:
+    class Embeddings:
+        def __init__(self):
+            self.sizes = []
+
+        def embed(self, texts):
+            self.sizes.append(len(texts))
+            return [[0.1, 0.9] for _ in texts]
+
+    class Collection:
+        def __init__(self):
+            self.ids = []
+
+        def upsert(self, ids, embeddings, documents, metadatas):
+            assert len(ids) == len(embeddings) == len(documents) == len(metadatas) <= SNAPSHOT_BATCH
+            assert all(row["source_paper_id"] == "p" for row in metadatas)
+            self.ids.extend(ids)
+
+    rows = [
+        {"paper_id": "p", "chunk_id": str(i), "chunk_index": i, "page_num": i + 1, "text": "evidence"}
+        for i in range(2 * SNAPSHOT_BATCH + 1)
+    ]
+    snapshot = "pm:" + "b" * 32
+    client = Embeddings()
+    store = VectorStore(client, collection_name="test")
+    store.collection = Collection()
+    assert store.add_chunks(rows, snapshot=snapshot) == len(rows)
+    assert client.sizes == [SNAPSHOT_BATCH, SNAPSHOT_BATCH, 1]
+    assert store.collection.ids == [f"{snapshot}:{i}" for i in range(len(rows))]
+    for stop in (1, 2, 3):
+        calls = 0
+
+        def fence(stop=stop):
+            nonlocal calls
+            calls += 1
+            if calls == stop:
+                raise LeaseLostError("canceled")
+
+        store.collection = Collection()
+        client.sizes = []
+        try:
+            store.add_chunks(rows, snapshot=snapshot, before_write=fence)
+        except LeaseLostError:
+            pass
+        else:
+            raise AssertionError("Stale batch was published")
+        assert len(client.sizes) == (0 if stop == 1 else 1)
+        assert len(store.collection.ids) == (SNAPSHOT_BATCH if stop == 3 else 0)
 
 
 def test_safe_chroma_collection_name_after_truncation() -> None:

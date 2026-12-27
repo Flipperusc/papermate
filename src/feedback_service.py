@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
 from typing import Any
 
+from config import settings
 from src.db import db_session, init_db, transaction
 from src.qa_records import decode_evidence
 from src.team_service import require_team_role
 
+REVIEW_LOCKED = "反馈管理密码连续输错 5 次，请在 1 分钟后重试。"
 POSITIVE_FEEDBACK = "有帮助"
 NEGATIVE_FEEDBACK_TYPES = {
     "不准确",
@@ -24,6 +27,39 @@ FEEDBACK_OPTIONS = [
     "模型编造",
     "没有回答我的问题",
 ]
+
+
+def verify_review_password(user_id: int, team_id: int, session_version: int, password: str) -> bool:
+    """Limit repeated attempts per reviewer, independently of normal sign-in."""
+    if not settings.admin_password:
+        raise PermissionError("反馈管理密码尚未配置。")
+    with transaction() as conn:
+        require_team_role(user_id, team_id, "admin")
+        row = conn.execute(
+            """SELECT review_failures, review_locked_until > CURRENT_TIMESTAMP AS locked
+               FROM users WHERE user_id=? AND session_version=?""",
+            (user_id, session_version),
+        ).fetchone()
+        if row is None:
+            raise PermissionError("登录状态已变化，请重新登录。")
+        if row["locked"]:
+            raise PermissionError(REVIEW_LOCKED)
+        passed = (
+            bool(password)
+            and len(password) <= 1024
+            and hmac.compare_digest(password.encode(), settings.admin_password.encode())
+        )
+        failures = 0 if passed else row["review_failures"] + 1
+        conn.execute(
+            """UPDATE users SET review_failures=?,
+               review_locked_until=CASE WHEN ? THEN datetime('now','+1 minute') END
+               WHERE user_id=?""",
+            (failures % 5, failures >= 5, user_id),
+        )
+    # Raise only after committing the fifth failure.
+    if failures >= 5:
+        raise PermissionError(REVIEW_LOCKED)
+    return passed
 
 
 def is_negative_feedback(feedback_type: str) -> bool:
@@ -55,7 +91,7 @@ def save_feedback(
     with transaction() as connection:
         if user_id is not None:
             row = connection.execute(
-                "SELECT team_id, project_id FROM papers WHERE paper_id = ?", (paper_id,)
+                "SELECT team_id, project_id FROM live_papers WHERE paper_id = ?", (paper_id,)
             ).fetchone()
             if (
                 not row
@@ -67,8 +103,9 @@ def save_feedback(
             require_team_role(user_id, team_id, "editor")
             if qa_log_id is not None:
                 source = connection.execute(
-                    "SELECT question, answer FROM qa_logs WHERE qa_log_id = ? AND paper_id = ? AND user_id = ?",
-                    (qa_log_id, paper_id, user_id),
+                    """SELECT question, answer FROM qa_logs WHERE qa_log_id=? AND paper_id=? AND user_id=?
+                       AND team_id=? AND project_id IS ? AND history_hidden_at IS NULL""",
+                    (qa_log_id, paper_id, user_id, team_id, project_id),
                 ).fetchone()
                 if not source:
                     raise PermissionError("这条问答记录不属于当前用户或论文。")
@@ -88,7 +125,7 @@ def save_feedback(
             paper_row = connection.execute(
                 """
                 SELECT team_id, project_id
-                FROM papers
+                FROM live_papers
                 WHERE paper_id = ?
                 """,
                 (paper_id,),

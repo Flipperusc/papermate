@@ -3,6 +3,8 @@
 .venv/
 .venv*/
 .verify/
+offline-wheels/
+PaperMate-Wheels.sha256
 .claude/
 .streamlit/secrets.toml
 backups/

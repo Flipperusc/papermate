@@ -3,12 +3,45 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
 T = TypeVar("T")
 RETRYABLE_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
+_validator: ContextVar[Callable[[], None] | None] = ContextVar("request_validator", default=None)
+
+
+class RequestInterrupted(Exception):
+    """Do not treat a failed local authorization check as a provider outage."""
+
+
+@contextmanager
+def guard_requests(validator: Callable[[], None]) -> Iterator[None]:
+    """Check lease and membership for each provider attempt in this task only."""
+    token = _validator.set(validator)
+    try:
+        yield
+    except RequestInterrupted as exc:
+        # Restore the original error for the worker's cancellation / failure policy.
+        if exc.__cause__ is not None:
+            raise exc.__cause__ from None
+        raise
+    finally:
+        _validator.reset(token)
+
+
+def before_request() -> None:
+    check = _validator.get()
+    if check:
+        try:
+            check()
+        except Exception as exc:
+            raise RequestInterrupted("任务已停止，无法继续请求。") from exc
 
 
 @dataclass(frozen=True)
@@ -35,8 +68,11 @@ def call_with_retries(
     last_error: BaseException | None = None
 
     for attempt in range(1, max_attempts + 1):
+        before_request()
         try:
             return operation()
+        except RequestInterrupted:
+            raise
         except retry_exceptions as exc:
             last_error = exc
             if attempt >= max_attempts:

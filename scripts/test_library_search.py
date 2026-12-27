@@ -21,6 +21,7 @@ from config import settings
 from src.auth_service import create_user
 from src.backup import check_backup, create_backup
 from src.db import get_db_connection, init_db, save_paper_and_chunks, transaction
+from src.evidence_search import SearchCriteria, search_passages
 from src.library_search import CANDIDATE_LIMIT, configure_index, index_status, references_consistent
 from src.paper_service import list_accessible_papers
 from src.reading_service import save_reading_notes
@@ -216,7 +217,18 @@ def benchmark(output: Path) -> None:
             ]
             paper(scope, f"sample{i:04}", texts)
     report = {"papers": size, "chunks": size * 40, "runs": 7, "page_size": 12}
+    evidence = [
+        SearchCriteria("优化效率"),
+        SearchCriteria("Marigold | recall"),
+        SearchCriteria("优化效率 | zed-0005", False),
+        SearchCriteria("研究"),
+        SearchCriteria("precision | recall", False),
+        SearchCriteria("nope"),
+        SearchCriteria("number | precision | recall | results | methods | 研究", False),
+    ]
+    report["passages"] = {}
     expected = {}
+    documents = {}
     for phase in ("literal", "indexed"):
         if phase == "indexed":
             start = perf_counter()
@@ -240,6 +252,24 @@ def benchmark(output: Path) -> None:
                 "median_ms": round(statistics.median(durations), 3),
             }
         report[phase]["db_bytes"] = settings.db_path.stat().st_size
+        report["passages"][phase] = {}
+        for criteria in evidence:
+            rows = search_passages(**scope, criteria=criteria)
+            if phase == "literal":
+                documents[criteria] = rows
+            assert rows == documents[criteria]
+            durations = []
+            for _ in range(report["runs"]):
+                start = perf_counter()
+                rows = search_passages(**scope, criteria=criteria)
+                durations.append((perf_counter() - start) * 1000)
+                assert rows == documents[criteria]
+            report["passages"][phase][criteria.text] = {
+                "match_all": criteria.match_all,
+                "papers": rows[0]["paper_count"] if rows else 0,
+                "matches": rows[0]["hit_count"] if rows else 0,
+                "median_ms": round(statistics.median(durations), 3),
+            }
     data = json.dumps(report, ensure_ascii=False, indent=2)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(data + "\n", encoding="utf-8")

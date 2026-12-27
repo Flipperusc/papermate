@@ -31,8 +31,30 @@ jobs:
           cache: pip
           cache-dependency-path: |
             requirements.txt
+            requirements-local.txt
+            requirements-models.txt
             requirements.lock
             requirements-dev.txt
+      - name: Test the local-only installation without model dependencies
+        if: runner.os == 'Linux'
+        run: |
+          python -m venv "$RUNNER_TEMP/reader"
+          source "$RUNNER_TEMP/reader/bin/activate"
+          python -m pip install -c requirements.lock -r requirements-local.txt
+          python -m pip check
+          python -c "from importlib.util import find_spec; assert not any(map(find_spec, ('openai', 'chromadb')))"
+          python scripts/test_offline_pipeline.py
+          python scripts/test_pdf_annotations.py
+          python scripts/test_local_launcher.py
+      - name: Verify the Windows setup entry and its offline checks
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call PaperMate-Setup.cmd --no-pause
+          if errorlevel 1 exit /b 1
+          .venv312\Scripts\python.exe -I -X utf8 scripts\setup_reader.py --check
+          if errorlevel 1 exit /b 1
+          .venv312\Scripts\python.exe scripts\test_offline_pipeline.py
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m pip check
       - run: python -m ruff check app.py config.py ui src scripts
@@ -48,8 +70,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python scripts/verify_ui.py --browser chromium --output .verify/ui
-          python scripts/verify_ui.py --browser chromium --preview --no-screenshots --output .verify/preview-ui
-          python scripts/verify_model_ui.py --browser chromium --no-screenshots --output .verify/model-ui
+          python scripts/verify_ui.py --browser chromium --preview --no-screenshots --runtime-python "$RUNNER_TEMP/reader/bin/python" --output .verify/preview-ui
+          "$RUNNER_TEMP/reader/bin/python" -m pip install -c requirements.lock -r requirements-models.txt
+          "$RUNNER_TEMP/reader/bin/python" -m pip check
+          "$RUNNER_TEMP/reader/bin/python" -c "from importlib.util import find_spec; assert find_spec('openai') and not find_spec('chromadb')"
+          python scripts/verify_model_ui.py --browser chromium --runtime-python "$RUNNER_TEMP/reader/bin/python" --no-screenshots --output .verify/model-ui
+          python scripts/verify_notes_ui.py --browser chromium --no-screenshots --output .verify/notes-ui
+          python scripts/verify_review_ui.py --browser chromium --output .verify/review-ui
+      - name: Check keyboard navigation, responsive widths and accessibility
+        if: runner.os == 'Linux'
+        run: |
+          npm install --prefix .verify/accessibility-tools --no-save --no-package-lock --ignore-scripts --no-audit --no-fund axe-core@4.14.1
+          python scripts/verify_accessibility.py --browser chromium --output .verify/accessibility
+      - name: Save isolated browser test evidence on failure
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolated-browser-failure
+          retention-days: 5
+          if-no-files-found: ignore
+          include-hidden-files: true
+          path: |
+            .verify/*/report.json
+            .verify/*/accessibility.json
+            .verify/*/failure.png
+            .verify/*/failure.txt
+            .verify/*/peer-failure.txt
 
   compose:
     runs-on: ubuntu-latest

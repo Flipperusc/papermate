@@ -5,77 +5,19 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from src.db import db_session, get_db_connection, init_db, transaction
+from src.db import db_session, get_db_connection, init_db, read_snapshot, transaction
+from src.errors import LeaseLostError
+from src.job_profiles import matches_profile, processing_profile, profile_predicate
+from src.job_status import STATUS_COLUMNS, close_dependents, mirror_status, restore_published_state
 from src.job_types import JOB_TYPES
 from src.logger import redact_secrets
+from src.queue_control import QueuePlan, preview_queue
 from src.team_service import require_team_role
 
 JOB_STATUSES = {"queued", "running", "succeeded", "failed", "canceled"}
 DEFAULT_JOB_LEASE_SECONDS = 300
 DEFAULT_RETRY_BASE_DELAY_SECONDS = 30
 DEFAULT_RETRY_MAX_DELAY_SECONDS = 900
-
-
-STATUS_COLUMNS = {"parse": "parse_status", "index": "index_status", "translate": "translation_status"}
-
-
-def _mirror_status(connection: Any, job: Any, status: str) -> None:
-    column = STATUS_COLUMNS.get(job["job_type"])
-    if column and job["paper_id"]:
-        connection.execute(
-            f"UPDATE papers SET {column} = ?, updated_at = CURRENT_TIMESTAMP WHERE paper_id = ?",
-            (status, job["paper_id"]),
-        )
-
-
-def _restore_published_state(connection: Any, job: Any) -> None:
-    """Keep the last successful document, index or translation usable after a failed replacement."""
-    kind = job["job_type"]
-    if kind not in STATUS_COLUMNS or not job["paper_id"]:
-        return
-    connection.execute(
-        """UPDATE papers SET
-           parse_status = CASE WHEN :kind = 'parse' THEN 'succeeded' ELSE parse_status END,
-           index_status = CASE
-              WHEN :kind NOT IN ('parse','index') THEN index_status
-              WHEN index_channels IN ('bm25,vector','vector,bm25') THEN 'succeeded'
-              WHEN index_channels IN ('bm25','vector') THEN 'partial'
-              ELSE index_status END,
-           translation_status = CASE
-              WHEN :kind IN ('parse','translate') AND COALESCE(translated_markdown_path, '') != '' THEN 'succeeded'
-              ELSE translation_status END,
-           updated_at = CURRENT_TIMESTAMP
-           WHERE paper_id = :pid AND EXISTS (SELECT 1 FROM chunks c WHERE c.paper_id = papers.paper_id)""",
-        {"pid": job["paper_id"], "kind": kind},
-    )
-
-
-def _close_dependents(connection: Any, job: Any, status: str) -> None:
-    """A canceled or failed parse must not strand jobs waiting for it."""
-    if job["job_type"] != "parse" or not job["paper_id"]:
-        return
-    dependents = connection.execute(
-        """SELECT job_id, job_type, paper_id FROM jobs WHERE paper_id = ?
-           AND status = 'queued' AND job_type IN ('index', 'translate', 'card')""",
-        (job["paper_id"],),
-    ).fetchall()
-    for dependent in dependents:
-        connection.execute(
-            """UPDATE jobs SET status = ?, finished_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP,
-               error_message = ?, last_error_code = 'PARSE_INCOMPLETE', next_run_at = NULL WHERE job_id = ?""",
-            (
-                status,
-                "解析已取消，请重新解析论文。" if status == "canceled" else "解析失败，请先重试解析。",
-                dependent["job_id"],
-            ),
-        )
-        _mirror_status(
-            connection,
-            dependent,
-            status
-            if status == "failed"
-            else ("unknown" if dependent["job_type"] == "index" else "not_started"),
-        )
 
 
 @transaction()
@@ -104,7 +46,7 @@ def enqueue_job(
             raise ValueError("任务参数与论文记录不一致。")
         if paper_id:
             paper = connection.execute(
-                "SELECT project_id, parse_status FROM papers WHERE paper_id = ? AND team_id = ?",
+                "SELECT project_id, parse_status FROM live_papers WHERE paper_id = ? AND team_id = ?",
                 (paper_id, team_id),
             ).fetchone()
             if not paper or (project_id is not None and paper["project_id"] != project_id):
@@ -146,9 +88,10 @@ def enqueue_job(
                 project_id,
                 user_id,
                 payload_json,
+                processing_profile,
                 max_attempts
             )
-            VALUES (?, 'queued', ?, ?, ?, ?, ?, ?)
+            VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 clean_type,
@@ -157,10 +100,11 @@ def enqueue_job(
                 project_id,
                 int(user_id),
                 json.dumps(payload or {}, ensure_ascii=False),
+                processing_profile(clean_type),
                 max(1, int(max_attempts)),
             ),
         )
-        _mirror_status(connection, {"paper_id": paper_id, "job_type": clean_type}, "queued")
+        mirror_status(connection, {"paper_id": paper_id, "job_type": clean_type}, "queued")
         return int(cursor.lastrowid)
 
 
@@ -169,9 +113,13 @@ def mark_worker_online(job_types: tuple[str, ...] | None, *, instance_id: str = 
     init_db()
     with db_session() as conn:
         conn.executemany(
-            """INSERT INTO worker_presence(lane,instance_id) VALUES (?,?)
-               ON CONFLICT DO UPDATE SET last_seen = CURRENT_TIMESTAMP, instance_id=excluded.instance_id""",
-            [(normalize_job_type(lane), instance_id) for lane in (job_types or JOB_TYPES)],
+            """INSERT INTO worker_presence(lane,instance_id,processing_profile) VALUES (?,?,?)
+               ON CONFLICT DO UPDATE SET last_seen = CURRENT_TIMESTAMP, instance_id=excluded.instance_id,
+                   processing_profile=excluded.processing_profile""",
+            [
+                (kind, instance_id, processing_profile(kind))
+                for kind in map(normalize_job_type, job_types or JOB_TYPES)
+            ],
         )
         conn.execute("DELETE FROM worker_presence WHERE last_seen < datetime('now','-1 day')")
 
@@ -191,12 +139,23 @@ def online_job_types(max_age: int = 90) -> set[str]:
         return {
             row[0]
             for row in conn.execute(
-                "SELECT lane FROM worker_presence WHERE last_seen > datetime(CURRENT_TIMESTAMP, ?)",
+                "SELECT lane, processing_profile FROM worker_presence WHERE last_seen > datetime(CURRENT_TIMESTAMP, ?)",
                 (f"-{max(1, int(max_age))} seconds",),
             )
+            if row[1] == processing_profile(row[0])
         }
 
 
+def _visible_job(row: Any, user_id: int) -> dict[str, Any]:
+    # Team members can see task status. A private card's destination,
+    # result and provider diagnostics belong to the submitting account.
+    item = dict(row)
+    if item["job_type"] == "card" and item["user_id"] != user_id:
+        item.update(payload_json="{}", result_json="{}", error_message="仅提交者可查看卡片任务详情。")
+    return normalize_job_row(item)
+
+
+@read_snapshot()
 def list_jobs(
     user_id: int,
     team_id: int,
@@ -210,7 +169,7 @@ def list_jobs(
 ) -> list[dict[str, Any]]:
     """Return recent jobs visible to a team member."""
     require_team_role(user_id, team_id, "viewer")
-    where_clauses = ["j.team_id = ?"]
+    where_clauses = ["j.team_id = ?", "NOT EXISTS(SELECT 1 FROM paper_trash t WHERE t.paper_id=j.paper_id)"]
     parameters: list[Any] = [int(team_id)]
     if paper_id:
         where_clauses.append("j.paper_id = ?")
@@ -239,9 +198,10 @@ def list_jobs(
             """,
             parameters,
         ).fetchall()
-    return [normalize_job_row(dict(row)) for row in rows]
+    return [_visible_job(row, user_id) for row in rows]
 
 
+@read_snapshot()
 def queue_progress_summary(
     user_id: int,
     team_id: int,
@@ -322,10 +282,10 @@ def queue_progress_summary(
             [int(team_id), *clean_types],
         ).fetchall()
 
-    running = [normalize_job_row(dict(row)) for row in running_rows]
-    queued_candidates = [normalize_job_row(dict(row)) for row in queued_candidate_rows]
+    running = [_visible_job(row, user_id) for row in running_rows]
+    queued_candidates = [_visible_job(row, user_id) for row in queued_candidate_rows]
     queued = queued_candidates[: max(1, int(queued_limit))]
-    active_jobs = [normalize_job_row(dict(row)) for row in active_rows]
+    active_jobs = [_visible_job(row, user_id) for row in active_rows]
     counts = {str(row["status"]): int(row["count"]) for row in count_rows}
     running_by_type: dict[str, dict[str, Any]] = {}
     for job in running:
@@ -379,50 +339,35 @@ def clear_team_queued_jobs(
     team_id: int,
     job_types: tuple[str, ...] | list[str] | None = None,
     reason: str = "用户清空等待队列",
+    *,
+    project_id: int | None = None,
+    expected: QueuePlan | None = None,
 ) -> dict[str, Any]:
-    """Cancel queued jobs for one team and restore paper statuses for manual scheduling."""
-    require_team_role(user_id, team_id, "admin")
-    clean_types = tuple(dict.fromkeys(normalize_job_type(job_type) for job_type in (job_types or JOB_TYPES)))
-    placeholders = ", ".join("?" for _ in clean_types)
-    parameters: list[Any] = [int(team_id), *clean_types]
-    init_db()
+    """Only cancel the exact jobs the administrator reviewed, including dependencies."""
+    plan = preview_queue(
+        user_id,
+        team_id,
+        project_id=project_id,
+        job_types=tuple(normalize_job_type(kind) for kind in job_types) if job_types else None,
+    )
+    if expected is not None and plan != expected:
+        raise ValueError("等待队列有变化，本次未取消任何任务。请关闭后重新核对。")
+    jobs = [dict(task._asdict()) for task in plan.tasks]
     with db_session() as connection:
-        rows = connection.execute(
-            f"""
-            SELECT job_id, job_type, paper_id
-            FROM jobs
-            WHERE team_id = ?
-                AND job_type IN ({placeholders})
-                AND status = 'queued'
-            ORDER BY job_id ASC
-            """,
-            parameters,
-        ).fetchall()
-        jobs = [dict(row) for row in rows]
-        if not jobs:
-            return {"cleared_count": 0, "jobs": []}
-
-        job_ids = [int(job["job_id"]) for job in jobs]
-        id_placeholders = ", ".join("?" for _ in job_ids)
-        connection.execute(
-            f"""
-            UPDATE jobs
-            SET
-                status = 'canceled',
-                error_message = ?,
-                finished_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE job_id IN ({id_placeholders})
-                AND status = 'queued'
-            """,
-            [str(reason or "")[:4000], *job_ids],
-        )
+        for start in range(0, len(jobs), 400):
+            batch = jobs[start : start + 400]
+            ids = [job["job_id"] for job in batch]
+            marks = ",".join("?" for _ in ids)
+            connection.execute(
+                f"""UPDATE jobs SET status='canceled',error_message=?,next_run_at=NULL,
+                finished_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+                WHERE job_id IN ({marks}) AND status='queued'""",
+                [str(reason or "")[:4000], *ids],
+            )
+            restore_paper_statuses_after_queue_clear(connection, batch)
         for job in jobs:
-            _close_dependents(connection, job, "canceled")
-        restore_paper_statuses_after_queue_clear(connection, jobs)
-        for job in jobs:
-            _restore_published_state(connection, job)
-        return {"cleared_count": len(jobs), "jobs": [normalize_job_row(job) for job in jobs]}
+            restore_published_state(connection, job)
+    return {"cleared_count": len(jobs), "jobs": [normalize_job_row(job) for job in jobs]}
 
 
 def restore_paper_statuses_after_queue_clear(connection: Any, jobs: list[dict[str, Any]]) -> None:
@@ -563,6 +508,7 @@ def claim_next_job_for_worker(
     where_clauses = [
         "j.status = 'queued'",
         "j.attempt_count < j.max_attempts",
+        "NOT EXISTS(SELECT 1 FROM paper_trash t WHERE t.paper_id=j.paper_id)",
         "(j.next_run_at IS NULL OR j.next_run_at <= CURRENT_TIMESTAMP)",
         """
         NOT (
@@ -588,11 +534,8 @@ def claim_next_job_for_worker(
         )
         """,
     ]
-    parameters: list[Any] = []
-    if clean_types:
-        placeholders = ", ".join("?" for _ in clean_types)
-        where_clauses.append(f"j.job_type IN ({placeholders})")
-        parameters.extend(clean_types)
+    guard, parameters = profile_predicate(clean_types or tuple(sorted(JOB_TYPES)))
+    where_clauses.append(guard)
 
     init_db()
     connection = get_db_connection()
@@ -629,7 +572,7 @@ def claim_next_job_for_worker(
                 job_id,
             ),
         )
-        _mirror_status(connection, row, "running")
+        mirror_status(connection, row, "running")
         updated = connection.execute(
             "SELECT * FROM jobs WHERE job_id = ?",
             (job_id,),
@@ -713,15 +656,11 @@ def _recover(job_types: tuple[str, ...] | list[str] | None, *, expired_only: boo
                    error_message = '任务中断，已重新排队。', updated_at = CURRENT_TIMESTAMP WHERE job_id = ?""",
                 (row["job_id"],),
             )
-            _mirror_status(conn, row, "queued")
+            mirror_status(conn, row, "queued")
             recovered.append(
                 {"job_id": row["job_id"], "job_type": row["job_type"], "paper_id": row["paper_id"]}
             )
     return recovered
-
-
-class LeaseLostError(RuntimeError):
-    """A canceled or reassigned attempt must never publish a stale result."""
 
 
 def require_active_job(job: dict[str, Any]) -> None:
@@ -755,7 +694,7 @@ def complete_job(job_id: int, result: dict[str, Any] | None = None, *, worker_id
             if row["job_type"] == "index" and (result or {}).get("index_status") == "partial"
             else "succeeded"
         )
-        _mirror_status(conn, row, status)
+        mirror_status(conn, row, status)
         if row["job_type"] == "index" and row["paper_id"] and result:
             channels = [name for name in ("bm25", "vector") if result.get(f"{name}_count")]
             if channels:
@@ -807,10 +746,10 @@ def fail_job(
                 job_id,
             ),
         )
-        _mirror_status(conn, row, status)
+        mirror_status(conn, row, status)
         if not retry:
-            _close_dependents(conn, row, "failed")
-            _restore_published_state(conn, row)
+            close_dependents(conn, row, "failed")
+            restore_published_state(conn, row)
         return status
 
 
@@ -822,36 +761,61 @@ def _editable_job(user_id: int, job_id: int) -> dict[str, Any]:
     return job
 
 
-def retry_job(user_id: int, job_id: int) -> None:
+def retry_job(
+    user_id: int, job_id: int, *, confirmed_profile: str | None = None, expected_revision: int | None = None
+) -> None:
     """An explicit retry starts a fresh attempt budget, even after exhaustion."""
     with transaction() as conn:
         job = _editable_job(user_id, job_id)
         if job["job_type"] == "card" and job["user_id"] != user_id:
             raise PermissionError("只有提交者本人可以重试卡片生成任务。")
+        if expected_revision is not None and job["status_revision"] != expected_revision:
+            raise ValueError("任务已变化，请刷新后重新核对。")
         if job["status"] not in {"failed", "canceled"}:
             raise ValueError("仅可重试失败或已取消的任务。")
+        kind = job["job_type"]
+        current_profile = processing_profile(kind)
+        if not matches_profile(kind, job["processing_profile"]) and confirmed_profile != current_profile:
+            raise ValueError("处理配置已变化。请核对服务后确认是否使用新配置。")
         if job["paper_id"]:
-            if conn.execute(
-                """SELECT 1 FROM jobs WHERE paper_id = ? AND job_type = ? AND status IN ('queued','running')""",
-                (job["paper_id"], job["job_type"]),
+            if not conn.execute(
+                "SELECT 1 FROM live_papers WHERE paper_id=? AND team_id=?",
+                (job["paper_id"], job["team_id"]),
             ).fetchone():
-                raise ValueError("相同任务已在队列中。")
+                raise ValueError("请先从回收站恢复论文。")
+            active = conn.execute(
+                """SELECT job_type,user_id,payload_json,status FROM jobs
+                   WHERE paper_id=? AND status IN ('queued','running')""",
+                (job["paper_id"],),
+            ).fetchall()
+            for row in active:
+                if row["job_type"] == kind and (
+                    kind != "card"
+                    or (
+                        row["user_id"] == user_id
+                        and parse_json_field(row["payload_json"]).get("library_id")
+                        == job["payload"].get("library_id")
+                    )
+                ):
+                    raise ValueError("相同任务已在队列中。")
+                if kind == "parse" and row["status"] == "running":
+                    raise ValueError("这篇论文正在处理其他任务，请等待完成后再解析。")
             if (
                 job["job_type"] in {"index", "card", "translate"}
                 and not conn.execute(
-                    "SELECT 1 FROM papers WHERE paper_id = ? AND parse_status = 'succeeded'",
+                    "SELECT 1 FROM live_papers WHERE paper_id = ? AND parse_status = 'succeeded'",
                     (job["paper_id"],),
                 ).fetchone()
             ):
                 raise ValueError("请先完成论文解析。")
         conn.execute(
-            """UPDATE jobs SET status = 'queued', error_message = '', result_json = '{}', last_error_code = '',
+            """UPDATE jobs SET status = 'queued', processing_profile = ?, user_id = ?, error_message = '', result_json = '{}', last_error_code = '',
                attempt_count = 0, worker_id = NULL, locked_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL,
                next_run_at = NULL, started_at = NULL, finished_at = NULL, updated_at = CURRENT_TIMESTAMP
                WHERE job_id = ?""",
-            (job_id,),
+            (current_profile, user_id, job_id),
         )
-        _mirror_status(conn, job, "queued")
+        mirror_status(conn, job, "queued")
         if job["job_type"] == "parse" and job["paper_id"]:
             if job["payload"].get("auto_created_from_upload"):
                 enqueue_job(
@@ -864,12 +828,16 @@ def retry_job(user_id: int, job_id: int) -> None:
                 )
 
 
-def cancel_job(user_id: int, job_id: int, *, queued_only: bool = False) -> bool:
+def cancel_job(
+    user_id: int, job_id: int, *, queued_only: bool = False, expected_revision: int | None = None
+) -> bool:
     """Revoke the lease before restoring state or canceling dependent jobs."""
     with transaction() as conn:
         job = _editable_job(user_id, job_id)
         if job["job_type"] == "card" and job["user_id"] != user_id:
             require_team_role(user_id, job["team_id"], "admin")
+        if expected_revision is not None and job["status_revision"] != expected_revision:
+            return False
         if job["status"] == "queued" or (not queued_only and job["status"] == "running"):
             conn.execute(
                 """UPDATE jobs SET status = 'canceled', worker_id = NULL, locked_at = NULL, heartbeat_at = NULL,
@@ -877,10 +845,10 @@ def cancel_job(user_id: int, job_id: int, *, queued_only: bool = False) -> bool:
                    updated_at = CURRENT_TIMESTAMP, error_message = '用户已取消任务。' WHERE job_id = ?""",
                 (job_id,),
             )
-            _mirror_status(conn, job, "queued")
+            mirror_status(conn, job, "queued")
             restore_paper_statuses_after_queue_clear(conn, [job])
-            _close_dependents(conn, job, "canceled")
-            _restore_published_state(conn, job)
+            close_dependents(conn, job, "canceled")
+            restore_published_state(conn, job)
             return True
         return False
 

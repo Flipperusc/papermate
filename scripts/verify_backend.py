@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from test_support import isolated_env
+from test_support import isolated_env, temporary_parent
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,17 +22,35 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SMOKE_COMMANDS: list[list[str]] = [
     ["-m", "compileall", "-q", "app.py", "config.py", "src", "ui", "scripts"],
     ["scripts/test_architecture_boundaries.py"],
+    ["scripts/test_reader_setup.py"],
     ["scripts/test_team_schema_migration.py"],
     ["scripts/test_team_permissions_jobs.py"],
+    ["scripts/test_membership.py"],
+    ["scripts/test_queue_control.py"],
     ["scripts/test_worker_runtime.py"],
+    ["scripts/test_job_profiles.py"],
+    ["scripts/test_worker_resilience.py"],
     ["scripts/test_paper_workflow_service.py"],
     ["scripts/test_offline_pipeline.py"],
     ["scripts/test_local_figures.py"],
+    ["scripts/test_pdf_annotations.py"],
+    ["scripts/test_original_recovery.py"],
     ["scripts/test_access_and_storage.py"],
+    ["scripts/test_card_publication.py"],
+    ["scripts/test_recycle_bin.py"],
+    ["scripts/test_project_files.py"],
+    ["scripts/test_note_versions.py"],
+    ["scripts/test_research_notebook.py"],
+    ["scripts/test_research_topics.py"],
+    ["scripts/test_question_archive.py"],
+    ["scripts/test_personal_export.py"],
     ["scripts/test_backup_runtime.py"],
+    ["scripts/test_restore_paths.py"],
     ["scripts/test_library_audit.py"],
     ["scripts/test_library_search.py"],
+    ["scripts/test_evidence_search.py"],
     ["scripts/test_study_workflow_service.py"],
+    ["scripts/test_study_continuity.py"],
     ["scripts/test_external_call_policy.py"],
     ["scripts/test_backend_diagnostics.py"],
     ["scripts/test_runtime_configuration.py"],
@@ -66,7 +84,7 @@ def main() -> int:
     for index, command in enumerate(commands, start=1):
         label = " ".join([sys.executable, *command])
         print(f"\n[{index}/{len(commands)}] {label}", flush=True)
-        with tempfile.TemporaryDirectory(prefix="papermate-check-") as temp:
+        with tempfile.TemporaryDirectory(prefix="pm-check-", dir=temporary_parent()) as temp:
             result = subprocess.run(
                 [sys.executable, *command],
                 cwd=PROJECT_ROOT,

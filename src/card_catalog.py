@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from src import publication
 from src.card_formats import CARD_FIELD_LABELS, format_cards
-from src.db import db_session
+from src.db import db_session, read_snapshot
 from src.team_service import require_team_role
 
 _ORDERS = {
@@ -36,7 +37,7 @@ class CardCatalog:
         require_team_role(self.viewer_id, self.team_id)
         sql = """FROM literature_cards c
             JOIN team_members m ON m.team_id = c.team_id AND m.user_id = ?
-            JOIN papers p ON p.paper_id = c.paper_id AND p.team_id = c.team_id
+            JOIN live_papers p ON p.paper_id = c.paper_id AND p.team_id = c.team_id
             LEFT JOIN projects pr ON pr.project_id = c.project_id AND pr.team_id = c.team_id
             LEFT JOIN card_libraries l ON l.library_id = c.library_id
                 AND l.team_id = c.team_id AND l.user_id = c.user_id
@@ -54,8 +55,10 @@ class CardCatalog:
                 sql += f" AND c.{column} = ?"
                 params.append(value)
         if self.search.strip():
-            sql += " AND instr(pm_fold(c.markdown), ?) > 0"
-            params.append(self.search.strip().casefold())
+            sql += (
+                " AND (instr(pm_fold(c.markdown),?) OR instr(pm_fold(c.venue),?) OR instr(pm_fold(c.doi),?))"
+            )
+            params.extend([self.search.strip().casefold()] * 3)
         return sql, params
 
     @property
@@ -66,6 +69,7 @@ class CardCatalog:
     def _prepare(conn) -> None:
         conn.create_function("pm_fold", 1, str.casefold, deterministic=True)
 
+    @read_snapshot()
     def options(self) -> dict[str, Any]:
         """Project-specific filters. Never materialize the card bodies to render controls."""
         base, params = self._base()
@@ -87,6 +91,7 @@ class CardCatalog:
             "years": [row[0] for row in years if row[0]],
         }
 
+    @read_snapshot()
     def page(
         self, number: int = 0, size: int = 20, *, focus: int | None = None
     ) -> tuple[list[dict[str, Any]], int, int]:
@@ -106,7 +111,7 @@ class CardCatalog:
                     number = (position[0] - 1) // size
             number = max(0, min(number, (total - 1) // size))
             rows = conn.execute(
-                f"""SELECT c.card_id, c.title, c.user_id {base}
+                f"""SELECT c.card_id, c.title, c.user_id, c.revision {base}
                     ORDER BY {self._order} LIMIT ? OFFSET ?""",
                 [*params, size, number * size],
             ).fetchall()
@@ -127,6 +132,8 @@ class CardCatalog:
             if kind == "Markdown"
             else "c.card_id," + ",".join(f"c.{key}" for key in CARD_FIELD_LABELS)
         )
+        if kind != "CSV":
+            columns += "," + ",".join(f"c.{key}" for key in publication.LABELS)
         with db_session() as conn:
             self._prepare(conn)
             rows = conn.execute(f"SELECT {columns} {base} ORDER BY {self._order}", params)

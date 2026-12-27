@@ -11,11 +11,32 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from src.db import save_qa_log, transaction
+from src.db import db_session, init_db, save_qa_log, transaction
+from src.external_call import guard_requests
 from src.job_service import enqueue_job
 from src.literature_card_service import get_card_library, save_literature_card
 from src.paper_service import get_accessible_paper
 from src.rag_pipeline import answer_question as rag_answer_question
+from src.team_service import MEMBER_REVISION
+
+
+def _question_scope(paper_id: str, user_id: int, session_version: int | None) -> tuple[Any, ...]:
+    """A narrow query used before each remote request and when saving an answer."""
+    init_db()
+    with db_session() as db:
+        current = db.execute(
+            f"""SELECT p.team_id,p.project_id,p.library_revision,p.markdown_path,p.parse_status,u.session_version,
+                   {MEMBER_REVISION} AS membership_revision
+            FROM live_papers p JOIN team_members m ON m.team_id=p.team_id
+            JOIN users u ON u.user_id=m.user_id
+            WHERE p.paper_id=? AND u.user_id=? AND m.role IN ('owner','admin','editor')""",
+            (paper_id, user_id),
+        ).fetchone()
+    if not current:
+        raise PermissionError("没有找到当前论文或无权提问。")
+    if session_version is not None and current["session_version"] != session_version:
+        raise PermissionError("登录状态已变化，请重新登录。")
+    return tuple(current)
 
 
 def answer_paper_question(
@@ -23,6 +44,7 @@ def answer_paper_question(
     question: str,
     *,
     user_id: int,
+    session_version: int | None = None,
 ) -> dict[str, Any]:
     """Answer one paper question and return the UI-ready QA record."""
     clean_question = str(question or "").strip()
@@ -30,26 +52,31 @@ def answer_paper_question(
         raise ValueError("请输入问题。")
     if len(clean_question) > 3000:
         raise ValueError("问题最多 3000 个字符。")
-    if not get_accessible_paper(paper_id, user_id, minimum_role="editor"):
-        raise PermissionError("没有找到当前论文或无权提问。")
+    original = _question_scope(paper_id, user_id, session_version)
 
-    rag_result = rag_answer_question(paper_id, clean_question, user_id=user_id)
-    # Retrieval and generation may outlive membership. Check again before returning evidence.
-    _require_editable_paper(paper_id, user_id)
+    def check() -> None:
+        if _question_scope(paper_id, user_id, session_version) != original:
+            raise ValueError("提问期间论文或登录状态已变化，请重新打开论文后再提问。")
+
+    with guard_requests(check):
+        rag_result = rag_answer_question(paper_id, clean_question, user_id=user_id)
+        check()
     answer = str(rag_result.get("answer") or "")
     qa_log_id = rag_result.get("qa_id")
     details = rag_result.get("retrieval_details") or rag_result.get("retrieval_debug", {})
     qa_log_save_failed = False
     if qa_log_id is None:
         try:
-            qa_log_id = save_qa_log(
-                paper_id,
-                clean_question,
-                answer,
-                user_id=user_id,
-                citations=rag_result.get("citations"),
-                retrieval_details=details,
-            )
+            with transaction():
+                check()
+                qa_log_id = save_qa_log(
+                    paper_id,
+                    clean_question,
+                    answer,
+                    user_id=user_id,
+                    citations=rag_result.get("citations"),
+                    retrieval_details=details,
+                )
         except (OSError, sqlite3.Error):
             qa_log_save_failed = True
 

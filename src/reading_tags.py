@@ -69,7 +69,7 @@ def list_reading_tags(user_id: int, team_id: int, project_id: int | None = None)
     with db_session() as conn:
         rows = conn.execute(
             """SELECT MIN(tag.label) AS label FROM reading_tags tag
-               JOIN papers p ON p.paper_id=tag.paper_id
+               JOIN live_papers p ON p.paper_id=tag.paper_id
                JOIN team_members m ON m.team_id=p.team_id AND m.user_id=tag.user_id
                WHERE tag.user_id=? AND p.team_id=? AND (? IS NULL OR p.project_id=?)
                GROUP BY tag.tag_key ORDER BY COUNT(*) DESC,tag.tag_key""",

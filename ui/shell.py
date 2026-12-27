@@ -10,7 +10,18 @@ from config import settings
 from src.auth_service import authenticate_user, create_user, get_user_by_id
 from src.job_service import online_job_types
 from src.team_service import ensure_user_workspace, list_projects, list_user_teams
-from ui.common import ROLE, Workspace, brand, esc, go, handle_errors, illustration, switch_account
+from ui.common import (
+    ROLE,
+    Workspace,
+    brand,
+    esc,
+    go,
+    handle_errors,
+    illustration,
+    named_choice,
+    switch_account,
+)
+from ui.return_path import restore
 
 
 def _folded_pages() -> str:
@@ -136,16 +147,10 @@ def _select_scope(user: dict[str, Any]) -> Workspace:
         ensure_user_workspace(user_id)
         teams = {int(t["team_id"]): t for t in list_user_teams(user_id)}
     selected = st.session_state.pop("pending_team", None)
-    if selected in teams or st.session_state.get("team_id") not in teams:
-        st.session_state["team_id"] = selected if selected in teams else next(iter(teams))
-    team_id = st.selectbox("团队", list(teams), format_func=lambda i: teams[i]["name"], key="team_id")
+    team_id = named_choice("团队", "team_id", {i: item["name"] for i, item in teams.items()}, selected)
     projects = {int(p["project_id"]): p for p in list_projects(user_id, team_id)}
     target = st.session_state.pop("pending_project", None)
-    if target in projects or st.session_state.get("project_id") not in projects:
-        st.session_state["project_id"] = target if target in projects else next(iter(projects))
-    project_id = st.selectbox(
-        "项目", list(projects), format_func=lambda i: projects[i]["name"], key="project_id"
-    )
+    project_id = named_choice("项目", "project_id", {i: item["name"] for i, item in projects.items()}, target)
     ctx = Workspace(
         user_id,
         user["username"],
@@ -155,6 +160,7 @@ def _select_scope(user: dict[str, Any]) -> Workspace:
         projects[project_id]["name"],
         teams[team_id]["role"],
         user["session_version"],
+        teams[team_id]["membership_revision"],
     )
     if st.session_state.get("scope") != ctx.scope:
         for key in (
@@ -163,16 +169,41 @@ def _select_scope(user: dict[str, Any]) -> Workspace:
             "recent_answer",
             "pm_search",
             "pdf_render",
+            "pdf_find",
             "reader_html",
             "selected_cards",
+            "compare_excerpts",
+            "active_topic",
+            "annotation_query",
+            "annotation_page",
+            "archive_open",
+            "archive_page",
+            "archive_query",
+            "archive_starred",
+            "archive_submitted",
+            "pending_topic",
+            "pending_research",
+            "evidence_query",
+            "evidence_page",
+            "evidence_pending",
+            "research_view",
+            "research_query",
+            "excerpt_query",
+            "drafts_only",
+            "annotated_only",
+            "research_stage",
             "selection",
             "library_page",
             "card_page",
         ):
             st.session_state.pop(key, None)
         if target != project_id:
+            st.session_state.pop("reader_origin", None)
             st.session_state.pop("active_paper_id", None)
             st.session_state.pop("source_request", None)
+            st.session_state.pop("pdf_request", None)
+            st.session_state.pop("show_notes", None)
+            st.session_state.pop("original_reader", None)
         st.session_state["scope"] = ctx.scope
     return ctx
 
@@ -184,9 +215,11 @@ def render_sidebar(user: dict[str, Any]) -> tuple[Workspace, str]:
             st.caption("离线体验 · 停止后清除数据")
         with st.container(key="pm_context", gap="small"):
             ctx = _select_scope(user)
+        restore(ctx)
         pages = {
             "论文工作台": "auto_stories",
             "论文库": "folder_open",
+            "研究笔记": "edit_note",
             "文献卡片库": "style",
             "任务中心": "checklist",
         }
@@ -220,5 +253,5 @@ def worker_notice(types: set[str]) -> None:
     if missing:
         human = {"parse": "解析", "index": "索引", "translate": "翻译", "card": "卡片", "eval": "检查"}
         names = "、".join(human[k] for k in sorted(missing))
-        st.warning(f"暂未检测到{names}进程。任务会保留在队列中，启动后台后自动处理。")
+        st.warning(f"暂未检测到配置匹配的{names}进程。请用与网页相同的配置启动后台，等待中的任务会保留。")
         st.code("python scripts/worker.py", language="bash")

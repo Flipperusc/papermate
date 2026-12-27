@@ -269,7 +269,8 @@ def build_image_element(
         "order": order,
         "page_num": page_num,
         "kind": str(item.get("type") or image.get("kind") or "image").lower(),
-        "path": image.get("path") or first_text_value(item, ("img_path", "image_path", "path")),
+        # Unmatched archive references are metadata, never a local file to read.
+        "path": image.get("path") or "",
         "mime_type": image.get("mime_type") or first_text_value(item, ("mime_type",)),
         "caption": image.get("caption") or caption,
         "alt_text": first_text_value(item, ("alt_text", "alt", "content")),
@@ -295,7 +296,8 @@ def build_table_element(
         "caption": image.get("caption") or first_text_value(item, ("table_caption", "caption")),
         "table_body": image.get("table_body")
         or first_text_value(item, ("table_body", "table_html", "html", "content")),
-        "path": image.get("path") or first_text_value(item, ("img_path", "image_path", "path")),
+        # Unmatched archive references are metadata, never a local file to read.
+        "path": image.get("path") or "",
         "bbox": image.get("bbox") or item.get("bbox"),
         "visual_id": image.get("visual_id") or "",
         "label": image.get("label") or "",

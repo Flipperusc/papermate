@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, BinaryIO
 
+from src.restore_paths import relocate_snapshot
+
 if TYPE_CHECKING:
     from config import Settings
 
@@ -182,12 +184,17 @@ def _manifest(archive: zipfile.ZipFile) -> tuple[str, dict]:
     return db, entries
 
 
-def check_backup(archive_path: Path, restore_to: Path | None = None) -> dict[str, int]:
+def check_backup(
+    archive_path: Path, restore_to: Path | None = None, *, relocate_from: str | None = None
+) -> dict[str, int]:
     """Stream-verify every byte. Restore only into a new directory, after all checks."""
+    changes = {}
+    if relocate_from is not None and restore_to is None:
+        raise ValueError("迁移只适用于恢复到新目录。")
     if restore_to is not None:
         if os.path.lexists(restore_to):
             raise FileExistsError("目标已存在，请另选新目录。")
-        restore_to = restore_to.absolute()
+        restore_to = restore_to.resolve()
         restore_to.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive_path, "r") as archive:
         db, entries = _manifest(archive)
@@ -211,10 +218,19 @@ def check_backup(archive_path: Path, restore_to: Path | None = None) -> dict[str
                     raise ValueError("文件校验失败。请使用其他完整备份。")
             count = _check_db(staged / db)
             if restore_to:
+                if relocate_from is not None:
+                    changes["relocated"] = relocate_snapshot(
+                        staged / db,
+                        relocate_from,
+                        restore_to,
+                        set(entries) - {db},
+                    )
+                    if _check_db(staged / db) != count:
+                        raise ValueError("迁移后论文数量不一致。")
                 if os.path.lexists(restore_to):
                     raise FileExistsError("恢复目标已存在。")
                 staged.rename(restore_to)
-    return {"papers": count, "files": len(entries), "bytes": size}
+    return {"papers": count, "files": len(entries), "bytes": size, **changes}
 
 
 def create_backup(config: Settings, output: Path) -> dict[str, int]:

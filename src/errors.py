@@ -6,6 +6,10 @@ from enum import Enum
 from typing import Any
 
 
+class LeaseLostError(RuntimeError):
+    """A canceled or reassigned attempt must never publish a stale result."""
+
+
 class PaperMateError(Exception):
     """Base exception for PaperMate."""
 
@@ -31,6 +35,7 @@ class ErrorCode(str, Enum):
     FILE_SAVE_FAILED = "FILE_SAVE_FAILED"
     PDF_TO_MARKDOWN_FAILED = "PDF_TO_MARKDOWN_FAILED"
     MARKDOWN_EMPTY = "MARKDOWN_EMPTY"
+    PDF_NO_TEXT = "PDF_NO_TEXT"
     CHUNK_EMPTY = "CHUNK_EMPTY"
     DEEPSEEK_API_KEY_MISSING = "DEEPSEEK_API_KEY_MISSING"
     DEEPSEEK_LLM_FAILED = "DEEPSEEK_LLM_FAILED"
@@ -51,7 +56,6 @@ class ErrorCode(str, Enum):
     EMPTY_FILE = "EMPTY_FILE"
     SAVE_FAILED = "FILE_SAVE_FAILED"
     PDF_PARSE_FAILED = "PDF_TO_MARKDOWN_FAILED"
-    PDF_NO_TEXT = "MARKDOWN_EMPTY"
     MINERU_API_TOKEN_MISSING = "MINERU_API_TOKEN_MISSING"
     MINERU_UPLOAD_URL_FAILED = "MINERU_UPLOAD_URL_FAILED"
     MINERU_UPLOAD_FAILED = "MINERU_UPLOAD_FAILED"
@@ -72,7 +76,8 @@ ERROR_MESSAGES: dict[ErrorCode, str] = {
     ErrorCode.EMPTY_FILE: "上传的文件为空，请重新选择 PDF 文件。",
     ErrorCode.FILE_SAVE_FAILED: "文件保存失败，请稍后重试。",
     ErrorCode.PDF_TO_MARKDOWN_FAILED: "PDF 转 Markdown 失败，请检查文件或解析服务后重试。",
-    ErrorCode.MARKDOWN_EMPTY: "Markdown 内容为空，请确认 PDF 可解析后重试。",
+    ErrorCode.MARKDOWN_EMPTY: "没有生成可用的正文，请检查解析结果后重试。",
+    ErrorCode.PDF_NO_TEXT: "未提取到文字。可以直接阅读 PDF、写笔记和手工建卡。扫描件如需全文检索，请先识别文字再导入。",
     ErrorCode.CHUNK_EMPTY: "论文切分结果为空，请换一份可解析的 PDF 后重试。",
     ErrorCode.MINERU_API_TOKEN_MISSING: "MinerU API Token 未配置，请在 .env 中填写 MINERU_API_TOKEN。",
     ErrorCode.MINERU_UPLOAD_URL_FAILED: "MinerU 上传链接申请失败，请检查 API Token 或服务状态。",

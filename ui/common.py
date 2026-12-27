@@ -8,8 +8,10 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
@@ -19,7 +21,8 @@ from src.errors import AppError
 from src.logger import get_logger
 from src.paper_service import get_accessible_paper, paper_to_processed_pdf
 from src.reading_service import record_open
-from src.team_service import can_manage_team, can_write, get_user_team_role
+from src.team_service import can_manage_team, can_write, current_membership
+from ui.return_path import remember
 
 logger = get_logger(__name__)
 
@@ -56,6 +59,7 @@ class Workspace:
     project_name: str
     role: str
     session_version: int
+    membership_revision: int = 0
 
     def ensure_current(self) -> None:
         """Dialogs and fragments can rerun without going through the main router."""
@@ -65,23 +69,33 @@ class Workspace:
         user = get_user_by_id(self.user_id)
         if not user or self.session_version != user["session_version"]:
             switch_account("登录状态已变化，请重新登录。")
-        if get_user_team_role(self.user_id, self.team_id) != self.role:
+        if current_membership(self.user_id, self.team_id) != (self.role, self.membership_revision):
             refresh("团队权限已更新。")
 
-    def download(self, action: Callable[..., str | bytes], *args: Any) -> Callable[[], str | bytes]:
+    def authorized(self) -> bool:
+        """Also usable in write transactions and deferred callbacks without a Streamlit context."""
+        user = get_user_by_id(self.user_id)
+        return bool(
+            user
+            and user["session_version"] == self.session_version
+            and current_membership(self.user_id, self.team_id) == (self.role, self.membership_revision)
+        )
+
+    def download(
+        self, action: Callable[..., str | bytes], *args: Any, **kwargs: Any
+    ) -> Callable[[], str | bytes]:
         """Recheck the account and team in the deferred thread before reading the resource."""
         account = st.session_state["account"]
 
-        def read() -> str | bytes:
-            user = get_user_by_id(self.user_id)
-            if (
-                account.get("signed_out")
-                or not user
-                or user["session_version"] != self.session_version
-                or get_user_team_role(self.user_id, self.team_id) != self.role
-            ):
+        def authorize() -> None:
+            if account.get("signed_out") or not self.authorized():
                 raise PermissionError("登录状态或团队权限已变化，请刷新后重试。")
-            return action(*args)
+
+        def read() -> str | bytes:
+            authorize()
+            data = action(*args, **kwargs)
+            authorize()
+            return data
 
         return read
 
@@ -95,7 +109,56 @@ class Workspace:
 
     @property
     def scope(self) -> str:
-        return f"{self.user_id}_{self.team_id}_{self.project_id}"
+        return f"{self.user_id}_{self.team_id}_{self.project_id}_{self.membership_revision}"
+
+
+def named_choice(
+    label: str, key: str, names: dict[int, str], target: int | None = None, *, collapsed: bool = False
+) -> int:
+    # Streamlit sends labels back to the server. Resolve duplicate names and
+    # resync the selected label when an item changes name in any session.
+    if len(set(names.values())) < len(names):
+        names = {i: f"{name}（#{i}）" for i, name in names.items()}
+    state = st.session_state
+    selected = target if target in names else state.get(key)
+    previous = f"_{key}_labels"
+    if selected not in names:
+        state[key] = next(iter(names))
+    elif target in names or names != state.get(previous):
+        state[key] = selected
+    state[previous] = names
+    return st.selectbox(
+        label,
+        list(names),
+        format_func=names.__getitem__,
+        key=key,
+        label_visibility="collapsed" if collapsed else "visible",
+    )
+
+
+def display_time(value: Any, *, date_only: bool = False, minutes: bool = False) -> str:
+    """Render SQLite UTC timestamps in the viewer's zone, including historical DST."""
+    try:
+        stamp = datetime.fromisoformat(str(value))
+    except ValueError:
+        return "时间未记录"
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    name = st.context.timezone
+    try:
+        zone = ZoneInfo(name) if isinstance(name, str) and 0 < len(name) < 128 else UTC
+        local = stamp.astimezone(zone)
+    except (KeyError, ValueError, OSError, OverflowError):
+        try:
+            local = stamp.astimezone(UTC)
+        except OverflowError:
+            return "时间未记录"
+    if date_only:
+        return local.date().isoformat()
+    # Numeric offsets stay unambiguous across the two occurrences of a repeated hour.
+    offset = local.strftime("%z")
+    suffix = "" if offset == "+0000" else f"{offset[:3]}:{offset[3:5]}"
+    return local.strftime("%Y-%m-%d %H:%M" if minutes else "%Y-%m-%d %H:%M:%S") + f" UTC{suffix}"
 
 
 def esc(value: Any) -> str:
@@ -147,18 +210,33 @@ def refresh(message: str) -> None:
     st.rerun()
 
 
-def open_paper(ctx: Workspace, paper_id: str, message: str = "", *, source_id: str | None = None) -> None:
+def open_paper(
+    ctx: Workspace,
+    paper_id: str,
+    message: str = "",
+    *,
+    source_id: str | None = None,
+    pdf_page: int | None = None,
+    notes: bool = False,
+) -> None:
     paper = get_accessible_paper(paper_id, ctx.user_id)
     if not paper or paper["team_id"] != ctx.team_id:
         raise PermissionError("论文已移除或当前团队无法访问。")
     if paper.get("project_id") and paper["project_id"] != ctx.project_id:
         st.session_state["pending_project"] = paper["project_id"]
     record_open(ctx.user_id, paper_id)
+    remember(ctx, paper_id)
     st.session_state["active_paper_id"] = paper_id
+    for key in ("source_request", "pdf_request", "show_notes", "original_reader"):
+        st.session_state.pop(key, None)
     if source_id:
         st.session_state["source_request"] = (paper_id, source_id)
-    else:
-        st.session_state.pop("source_request", None)
+    elif pdf_page:
+        st.session_state.pop(f"pdf_recovery_page_{paper_id}", None)
+        st.session_state["pdf_request"] = (paper_id, pdf_page)
+    elif notes:
+        st.session_state["show_notes"] = paper_id
+        st.session_state[f"layout_{paper_id}"] = "研究工具"
     go("论文工作台", message)
 
 

@@ -20,6 +20,7 @@ _REFERENCE_FIELDS = (
     "rerank_score",
     "final_score",
     "expanded_neighbor",
+    "excerpted",
     "parent_chunk_id",
     "bm25_score",
     "vector_distance",

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import streamlit as st
 
+from src.evaluation import page_label as page_label
 from ui.common import esc
 
 STRATEGIES = {
@@ -14,11 +16,6 @@ STRATEGIES = {
     "vector_fallback": "向量检索",
     "hybrid_empty": "未检索到可用片段",
 }
-
-
-def page_label(value: Any) -> str:
-    raw = str(value or "")
-    return f"第 {raw} 页" if raw.isdigit() else (raw or "未知页")
 
 
 def _scores(ref: dict[str, Any]) -> str:
@@ -37,13 +34,19 @@ def _scores(ref: dict[str, Any]) -> str:
     return " · ".join(scores)
 
 
-def render_excerpt(ref: dict[str, Any], index: int) -> None:
+def render_excerpt(ref: dict[str, Any], index: int, *, highlight: str = "") -> None:
     title = str(ref.get("section_title") or "正文")
     text = str(ref.get("text_preview") or ref.get("text") or "")
     label = f"片段 {index} · {page_label(ref.get('page_num'))} · {title}"
+    if ref.get("excerpted"):
+        label += " · 模型使用了原文节选"
     scores = _scores(ref)
     source = f'<div class="pm-ranks">{esc(scores)}</div>' if scores else ""
-    st.html(f'<div class="pm-meta">{esc(label)}</div><div class="pm-excerpt">{esc(text)}</div>{source}')
+    body = esc(text)
+    if highlight:
+        spans = re.split(f"({re.escape(highlight)})", text, flags=re.IGNORECASE | re.ASCII)
+        body = "".join(f"<mark>{esc(part)}</mark>" if i % 2 else esc(part) for i, part in enumerate(spans))
+    st.html(f'<div class="pm-meta">{esc(label)}</div><div class="pm-excerpt">{body}</div>{source}')
 
 
 def render_metrics(details: dict[str, Any], refs: list[dict[str, Any]]) -> None:

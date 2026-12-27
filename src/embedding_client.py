@@ -13,6 +13,7 @@ from config import settings
 from src.errors import EmbeddingError, ErrorCode
 from src.external_call import (
     RETRYABLE_STATUS_CODES,
+    RequestInterrupted,
     RetryPolicy,
     call_with_retries,
     release_client,
@@ -135,6 +136,8 @@ class EmbeddingClient:
                 _append_batch(
                     embeddings, [(item.index, item.embedding) for item in response.data], len(batch)
                 )
+        except RequestInterrupted:
+            raise
         except Exception as exc:
             logger.warning("Embedding failed. model=%s error=%s", self.model, safe_error_message(exc))
             raise EmbeddingError(ErrorCode.EMBEDDING_CALL_FAILED, detail=safe_error_message(exc)) from None

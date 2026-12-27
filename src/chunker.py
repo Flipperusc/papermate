@@ -6,11 +6,14 @@ import json
 import math
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any
 
 from config import settings
 from src.embedding_client import EmbeddingClient
+from src.errors import EmbeddingError
+from src.external_call import RequestInterrupted, safe_error_message
 from src.logger import get_logger
 from src.vlm_client import QwenVLMClient
 
@@ -255,6 +258,23 @@ def split_by_words(text: str, max_size: int) -> list[str]:
     return [chunk for chunk in chunks if chunk]
 
 
+@dataclass
+class ChunkingReport:
+    """Per-document fallback state. A single provider failure opens the circuit."""
+
+    sentence_fallback: bool = False
+    vision_failures: int = 0
+    vision_skipped: int = 0
+
+    def warnings(self) -> list[str]:
+        messages = []
+        if self.sentence_fallback:
+            messages.append("语义分块服务暂不可用，剩余正文已按句子分块，可正常阅读和检索。")
+        if self.vision_failures or self.vision_skipped:
+            messages.append(f"有 {self.vision_failures + self.vision_skipped} 张图片仅使用图注和页面信息。")
+        return messages
+
+
 def chunk_pages(
     paper_id: str,
     pages: list[dict[str, Any]] | None,
@@ -266,6 +286,7 @@ def chunk_pages(
     table_large_row_chunk_size: int | None = None,
     table_wide_column_group_size: int | None = None,
     include_images: bool = False,
+    report: ChunkingReport | None = None,
 ) -> list[dict[str, Any]]:
     """Split parsed PDF pages/elements into semantic multimodal chunks."""
     safe_chunk_size = max(1, int(chunk_size or settings.rag_chunk_size or DEFAULT_CHUNK_SIZE))
@@ -285,6 +306,7 @@ def chunk_pages(
         row_chunk_size=row_chunk_size,
         column_group_size=column_group_size,
         include_images=include_images,
+        report=report,
     )
 
 
@@ -298,6 +320,7 @@ def chunk_elements(
     row_chunk_size: int = 20,
     column_group_size: int = 9,
     include_images: bool = False,
+    report: ChunkingReport | None = None,
 ) -> list[dict[str, Any]]:
     """Chunk ordered text/image/table elements."""
     chunks: list[dict[str, Any]] = []
@@ -307,7 +330,8 @@ def chunk_elements(
     buffer_section = ""
     active_vlm_client = vlm_client
     vlm_attempts = 0
-    vlm_failures = 0
+    if report is None:
+        report = ChunkingReport()
     vlm_skip_logged = False
     max_vlm_images = max(0, int(settings.vlm_max_images_per_paper or 0))
     max_vlm_failures = max(1, int(settings.vlm_max_failures_per_paper or 1))
@@ -315,17 +339,21 @@ def chunk_elements(
     def get_vlm_client() -> Any:
         nonlocal active_vlm_client
         if active_vlm_client is None:
-            active_vlm_client = QwenVLMClient(timeout=settings.vlm_parse_timeout)
+            active_vlm_client = QwenVLMClient(
+                timeout=settings.vlm_parse_timeout, asset_root=settings.mineru_output_dir / paper_id
+            )
         return active_vlm_client
 
     def vlm_skip_reason() -> str:
         if not settings.vlm_enabled:
             return "disabled"
+        if vlm_client is None and not settings.vlm_api_key:
+            return "unconfigured"
         if max_vlm_images <= 0:
             return "budget_zero"
         if vlm_attempts >= max_vlm_images:
             return "budget_exhausted"
-        if vlm_failures >= max_vlm_failures:
+        if report.vision_failures >= max_vlm_failures:
             return "failure_fuse"
         return ""
 
@@ -340,7 +368,7 @@ def chunk_elements(
             paper_id,
             reason,
             vlm_attempts,
-            vlm_failures,
+            report.vision_failures,
             max_vlm_images,
             max_vlm_failures,
         )
@@ -349,7 +377,7 @@ def chunk_elements(
         nonlocal text_buffer, buffer_page, buffer_section
         if not text_buffer:
             return
-        for text in semantic_text_chunks(text_buffer, chunk_size, overlap, embedding_client):
+        for text in semantic_text_chunks(text_buffer, chunk_size, overlap, embedding_client, report=report):
             if not text.strip():
                 continue
             chunks.append(
@@ -390,6 +418,7 @@ def chunk_elements(
             skip_reason = vlm_skip_reason()
             if skip_reason:
                 log_vlm_skip_once(skip_reason)
+                report.vision_skipped += 1
                 image_vlm_client = None
             else:
                 image_vlm_client = get_vlm_client()
@@ -404,7 +433,7 @@ def chunk_elements(
                 vlm_skip_reason=skip_reason,
             )
             if image_vlm_client is not None and image_payload.get("vlm_error"):
-                vlm_failures += 1
+                report.vision_failures += 1
             continue
 
         for paragraph in split_page_paragraphs(str(element.get("text") or "")):
@@ -457,6 +486,8 @@ def semantic_text_chunks(
     chunk_size: int,
     overlap: int,
     embedding_client: Any | None = None,
+    *,
+    report: ChunkingReport | None = None,
 ) -> list[str]:
     """Split text by sentence embedding similarity and size-pack the results."""
     sentences = [sentence for paragraph in paragraphs for sentence in split_sentences(paragraph) if sentence]
@@ -466,12 +497,21 @@ def semantic_text_chunks(
         return pack_sentence_segments([[sentences[0]]], chunk_size, overlap)
 
     if embedding_client is None and (
-        not settings.embedding_api_key or settings.rag_chunk_strategy in {"local", "sentence"}
+        not settings.embedding_api_key
+        or settings.rag_chunk_strategy in {"local", "sentence"}
+        or (report and report.sentence_fallback)
     ):
         return pack_sentence_segments([sentences], chunk_size, overlap)
 
-    client = embedding_client or EmbeddingClient()
-    embeddings = client.embed(sentences)
+    try:
+        client = embedding_client or EmbeddingClient()
+        embeddings = client.embed(sentences)
+    except EmbeddingError as exc:
+        if embedding_client is not None or report is None:
+            raise
+        report.sentence_fallback = True
+        logger.warning("Semantic chunking unavailable, using sentence boundaries (%s)", exc.code.value)
+        return pack_sentence_segments([sentences], chunk_size, overlap)
     if len(embeddings) != len(sentences):
         raise ValueError("embedding count does not match sentence count")
 
@@ -584,7 +624,11 @@ def bind_image_to_chunks(
         image_payload["vlm_skipped"] = vlm_skip_reason
     description = image_description(image_payload, vlm_client)
 
-    if chunks and chunks[-1].get("chunk_type") != "table":
+    if (
+        chunks
+        and chunks[-1].get("chunk_type") != "table"
+        and chunks[-1]["page_num"] == image_payload["page_num"]
+    ):
         candidate = f"{chunks[-1]['text']}\n\n{description}".strip()
         if len(candidate) <= chunk_size:
             chunks[-1]["text"] = candidate
@@ -632,17 +676,15 @@ def image_description(image: dict[str, Any], vlm_client: Any | None) -> str:
     else:
         try:
             vlm_description = " ".join(str(vlm_client.describe(image)).split())
+        except RequestInterrupted:
+            raise
         except Exception as exc:
             vlm_description = fallback_image_description(image)
-            image["vlm_error"] = " ".join(str(exc).split())
+            image["vlm_error"] = safe_error_message(exc)
             logger.warning(
-                "VLM image description failed; using metadata fallback. "
-                "kind=%s page=%s path=%s sources=%s error=%s",
-                image.get("kind") or "image",
+                "VLM image description failed. page=%s error=%s",
                 image.get("page_num") or "",
-                image.get("path") or "",
-                image.get("source_paths") or [],
-                exc,
+                image["vlm_error"],
             )
     image["vlm_description"] = vlm_description
     parts = [
@@ -650,16 +692,11 @@ def image_description(image: dict[str, Any], vlm_client: Any | None) -> str:
         f"caption={image.get('caption') or ''}",
         f"alt={image.get('alt_text') or ''}",
         f"page={image.get('page_num') or ''}",
-        f"path={image.get('path') or ''}",
     ]
     bbox = image.get("bbox")
     if bbox:
         parts.append(f"bbox={bbox}")
     parts.append(f"vlm={vlm_description}")
-    if image.get("vlm_skipped"):
-        parts.append(f"vlm_skipped={image.get('vlm_skipped')}")
-    if image.get("vlm_error"):
-        parts.append(f"vlm_error={image.get('vlm_error')}")
     return "[图片: " + "; ".join(parts) + "]"
 
 
@@ -671,11 +708,7 @@ def fallback_image_description(image: dict[str, Any]) -> str:
         f"alt={image.get('alt_text') or ''}",
         f"label={image.get('label') or ''}",
         f"page={image.get('page_num') or ''}",
-        f"path={image.get('path') or ''}",
     ]
-    source_paths = image.get("source_paths") or []
-    if source_paths:
-        parts.append(f"sources={source_paths}")
     bbox = image.get("bbox")
     if bbox:
         parts.append(f"bbox={bbox}")
@@ -1115,6 +1148,8 @@ def chunk_text(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     overlap: int = DEFAULT_OVERLAP,
     embedding_client: Any | None = None,
+    *,
+    report: ChunkingReport | None = None,
 ) -> list[str]:
     """Split plain text into chunk text strings."""
     chunks = chunk_pages(
@@ -1123,5 +1158,6 @@ def chunk_text(
         chunk_size=chunk_size,
         overlap=overlap,
         embedding_client=embedding_client,
+        report=report,
     )
     return [chunk["text"] for chunk in chunks]

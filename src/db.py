@@ -80,6 +80,24 @@ def db_session() -> Iterator[sqlite3.Connection]:
 
 
 @contextmanager
+def read_snapshot() -> Iterator[sqlite3.Connection]:
+    """Keep related checks and reads consistent, without blocking WAL writers."""
+    init_db()
+    active = _TRANSACTION.get()
+    if active is not None:
+        yield active
+        return
+    with get_db_connection() as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        token = _TRANSACTION.set(connection)
+        try:
+            yield connection
+        finally:
+            _TRANSACTION.reset(token)
+
+
+@contextmanager
 def transaction() -> Iterator[sqlite3.Connection]:
     """Serialize a short read-modify-write operation across UI and worker processes.
 
@@ -159,6 +177,13 @@ CREATE TABLE IF NOT EXISTS literature_cards (
     research_question TEXT NOT NULL DEFAULT '',
     method_summary TEXT NOT NULL DEFAULT '',
     datasets TEXT NOT NULL DEFAULT '',
+    publication_type TEXT NOT NULL DEFAULT '',
+    venue TEXT NOT NULL DEFAULT '',
+    volume TEXT NOT NULL DEFAULT '',
+    issue TEXT NOT NULL DEFAULT '',
+    pages TEXT NOT NULL DEFAULT '',
+    doi TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
     markdown TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -209,6 +234,18 @@ def _initialize_schema(key: Path) -> None:
                 FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS membership_changes (
+                change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                team_id INTEGER NOT NULL REFERENCES teams(team_id) ON DELETE CASCADE,
+                actor_id INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
+                member_id INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
+                old_role TEXT,
+                new_role TEXT,
+                stopped_jobs INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_membership_recent ON membership_changes(team_id,change_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_membership_version ON membership_changes(team_id,member_id,change_id DESC);
             CREATE TABLE IF NOT EXISTS projects (
                 project_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 team_id INTEGER NOT NULL,
@@ -234,6 +271,7 @@ def _initialize_schema(key: Path) -> None:
                 parse_status TEXT NOT NULL DEFAULT 'succeeded',
                 index_status TEXT NOT NULL DEFAULT 'unknown',
                 index_channels TEXT NOT NULL DEFAULT '',
+                library_revision INTEGER NOT NULL DEFAULT 0,
                 translation_status TEXT NOT NULL DEFAULT 'not_started',
                 parser TEXT NOT NULL DEFAULT '',
                 markdown_path TEXT,
@@ -247,6 +285,25 @@ def _initialize_schema(key: Path) -> None:
                 FOREIGN KEY (owner_user_id) REFERENCES users (user_id) ON DELETE SET NULL,
                 FOREIGN KEY (team_id) REFERENCES teams (team_id) ON DELETE SET NULL,
                 FOREIGN KEY (project_id) REFERENCES projects (project_id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS paper_moves (
+                move_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                paper_id TEXT NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
+                team_id INTEGER NOT NULL REFERENCES teams(team_id) ON DELETE CASCADE,
+                source_id INTEGER REFERENCES projects(project_id) ON DELETE SET NULL,
+                target_id INTEGER REFERENCES projects(project_id) ON DELETE SET NULL,
+                moved_by INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
+                moved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_paper_moves ON paper_moves(paper_id, move_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_team_moves ON paper_moves(team_id,move_id DESC);
+
+            CREATE TABLE IF NOT EXISTS paper_trash (
+                trash_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                paper_id TEXT NOT NULL UNIQUE REFERENCES papers(paper_id) ON DELETE CASCADE,
+                removed_by INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
+                removed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
 
             CREATE TABLE IF NOT EXISTS chunks (
@@ -333,6 +390,8 @@ def _initialize_schema(key: Path) -> None:
                 project_id INTEGER,
                 user_id INTEGER,
                 payload_json TEXT NOT NULL DEFAULT '{}',
+                processing_profile TEXT NOT NULL DEFAULT '',
+                status_revision INTEGER NOT NULL DEFAULT 0,
                 result_json TEXT NOT NULL DEFAULT '{}',
                 error_message TEXT NOT NULL DEFAULT '',
                 attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -369,6 +428,7 @@ def _initialize_schema(key: Path) -> None:
                 stage TEXT NOT NULL DEFAULT 'unread',
                 notes TEXT NOT NULL DEFAULT '',
                 revision INTEGER NOT NULL DEFAULT 0,
+                notes_saved_at TEXT,
                 opened_at TEXT,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (user_id, paper_id)
@@ -385,6 +445,126 @@ def _initialize_schema(key: Path) -> None:
                 FOREIGN KEY (user_id, paper_id) REFERENCES reading_state(user_id, paper_id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_reading_tags ON reading_tags(user_id, tag_key, paper_id);
+            CREATE TABLE IF NOT EXISTS reading_excerpts (
+                excerpt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                paper_id TEXT NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
+                chunk_id TEXT NOT NULL,
+                page_num INTEGER NOT NULL,
+                section_title TEXT NOT NULL,
+                quote TEXT NOT NULL,
+                annotation TEXT NOT NULL DEFAULT '',
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_excerpts_paper ON reading_excerpts(paper_id, user_id, chunk_id);
+            CREATE INDEX IF NOT EXISTS idx_excerpts_reader ON reading_excerpts(user_id, excerpt_id DESC);
+
+            CREATE TABLE IF NOT EXISTS pdf_annotations (
+                annotation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                paper_id TEXT NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
+                page_num INTEGER NOT NULL CHECK (page_num > 0),
+                phrase TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CHECK (phrase<>'' OR note<>'')
+            );
+            CREATE INDEX IF NOT EXISTS idx_pdf_annotations_page
+                ON pdf_annotations(paper_id,user_id,page_num,annotation_id);
+            CREATE INDEX IF NOT EXISTS idx_pdf_annotations_recent
+                ON pdf_annotations(user_id,updated_at DESC,annotation_id DESC);
+
+            CREATE TABLE IF NOT EXISTS research_topics (
+                topic_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                project_id INTEGER NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                question TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                synthesis TEXT NOT NULL DEFAULT '',
+                synthesis_key TEXT NOT NULL DEFAULT '',
+                next_number INTEGER NOT NULL DEFAULT 1,
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_topics_owner
+                ON research_topics(user_id,project_id,updated_at DESC,topic_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_topics_project ON research_topics(project_id);
+            CREATE TABLE IF NOT EXISTS topic_sources (
+                topic_id INTEGER NOT NULL REFERENCES research_topics(topic_id) ON DELETE CASCADE,
+                number INTEGER NOT NULL CHECK (number > 0),
+                excerpt_id INTEGER REFERENCES reading_excerpts(excerpt_id) ON DELETE SET NULL,
+                PRIMARY KEY(topic_id,number),
+                UNIQUE(topic_id,excerpt_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_sources_excerpt ON topic_sources(excerpt_id);
+            -- ON DELETE SET NULL retains the citation number, but a model
+            -- answer may repeat the deleted excerpt. Remove that copy too.
+            CREATE TRIGGER IF NOT EXISTS clear_deleted_excerpt_comparison
+            AFTER UPDATE OF excerpt_id ON topic_sources
+            WHEN OLD.excerpt_id IS NOT NULL AND NEW.excerpt_id IS NULL
+            BEGIN
+                UPDATE research_topics SET synthesis='',synthesis_key='',revision=revision+1,
+                    updated_at=strftime('%Y-%m-%d %H:%M:%f','now')
+                    WHERE topic_id=NEW.topic_id;
+            END;
+            CREATE TABLE IF NOT EXISTS saved_searches (
+                search_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                project_id INTEGER NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                name_key TEXT NOT NULL,
+                criteria_json TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (user_id, project_id, name_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_searches_project ON saved_searches(project_id);
+
+            CREATE TABLE IF NOT EXISTS reading_drafts (
+                draft_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                paper_id TEXT NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                stage TEXT NOT NULL,
+                notes TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_reading_drafts ON reading_drafts(paper_id, user_id, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS reading_history (
+                user_id INTEGER NOT NULL,
+                paper_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                stage TEXT NOT NULL,
+                notes TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                updated_at TEXT,
+                PRIMARY KEY (user_id, paper_id, revision),
+                FOREIGN KEY (user_id, paper_id) REFERENCES reading_state(user_id, paper_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS vector_snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                collection_name TEXT NOT NULL DEFAULT '',
+                paper_id TEXT NOT NULL REFERENCES papers(paper_id) ON DELETE CASCADE,
+                job_id INTEGER REFERENCES jobs(job_id) ON DELETE SET NULL,
+                worker_id TEXT,
+                attempt INTEGER,
+                published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0,1)),
+                next_try_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_published_vectors
+                ON vector_snapshots(paper_id) WHERE published=1;
+            CREATE INDEX IF NOT EXISTS idx_vector_pending
+                ON vector_snapshots(next_try_at) WHERE published=0;
+            CREATE INDEX IF NOT EXISTS idx_vector_job ON vector_snapshots(job_id);
+
             CREATE TABLE IF NOT EXISTS pending_vector_deletes (
                 paper_id TEXT PRIMARY KEY,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -393,6 +573,7 @@ def _initialize_schema(key: Path) -> None:
             );
             CREATE TABLE IF NOT EXISTS worker_presence (
                 lane TEXT NOT NULL,
+                processing_profile TEXT NOT NULL DEFAULT '',
                 instance_id TEXT NOT NULL DEFAULT '',
                 last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (lane, instance_id)
@@ -412,6 +593,8 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
     pre_team = "team_id" not in {row["name"] for row in connection.execute("PRAGMA table_info(papers)")}
     # This app keeps user data in local SQLite files, so startup migrations must
     # be repeatable and additive instead of assuming a freshly created schema.
+    ensure_columns(connection, "membership_changes", {"stopped_ids_json": "TEXT NOT NULL DEFAULT '[]'"})
+    ensure_columns(connection, "vector_snapshots", {"collection_name": "TEXT NOT NULL DEFAULT ''"})
     ensure_columns(
         connection,
         "card_libraries",
@@ -434,6 +617,7 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
             "parse_status": "TEXT NOT NULL DEFAULT 'succeeded'",
             "index_status": "TEXT NOT NULL DEFAULT 'unknown'",
             "index_channels": "TEXT NOT NULL DEFAULT ''",
+            "library_revision": "INTEGER NOT NULL DEFAULT 0",
             "translation_status": "TEXT NOT NULL DEFAULT 'not_started'",
             "parser": "TEXT NOT NULL DEFAULT ''",
             "markdown_path": "TEXT",
@@ -501,6 +685,13 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
             "research_question": "TEXT NOT NULL DEFAULT ''",
             "method_summary": "TEXT NOT NULL DEFAULT ''",
             "datasets": "TEXT NOT NULL DEFAULT ''",
+            "publication_type": "TEXT NOT NULL DEFAULT ''",
+            "venue": "TEXT NOT NULL DEFAULT ''",
+            "volume": "TEXT NOT NULL DEFAULT ''",
+            "issue": "TEXT NOT NULL DEFAULT ''",
+            "pages": "TEXT NOT NULL DEFAULT ''",
+            "doi": "TEXT NOT NULL DEFAULT ''",
+            "revision": "INTEGER NOT NULL DEFAULT 1",
             "markdown": "TEXT NOT NULL DEFAULT ''",
             "created_at": "TEXT",
             "updated_at": "TEXT",
@@ -510,6 +701,8 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
         connection,
         "jobs",
         {
+            "processing_profile": "TEXT NOT NULL DEFAULT ''",
+            "status_revision": "INTEGER NOT NULL DEFAULT 0",
             "worker_id": "TEXT",
             "heartbeat_at": "TEXT",
             "lease_expires_at": "TEXT",
@@ -517,7 +710,20 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
             "last_error_code": "TEXT NOT NULL DEFAULT ''",
         },
     )
+    # Timestamps have second resolution. A queue entry can leave and
+    # re-enter the same state before an open dialog is confirmed.
+    connection.execute("""CREATE TRIGGER IF NOT EXISTS pm_job_status_revision
+        AFTER UPDATE OF status ON jobs WHEN OLD.status IS NOT NEW.status
+        BEGIN
+            UPDATE jobs SET status_revision=OLD.status_revision+1 WHERE job_id=NEW.job_id;
+        END""")
     migrate_card_tables(connection)
+    # All normal document reads go through this view. Backups, maintenance,
+    # migration and duplicate checks deliberately include the recycle bin.
+    connection.execute("""CREATE VIEW IF NOT EXISTS live_papers AS
+        SELECT p.* FROM papers p WHERE NOT EXISTS (
+            SELECT 1 FROM paper_trash t WHERE t.paper_id=p.paper_id
+        )""")
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_literature_cards_updated_at ON literature_cards(updated_at DESC)"
     )
@@ -587,11 +793,17 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
         {
             "session_version": "INTEGER NOT NULL DEFAULT 1",
             "login_failures": "INTEGER NOT NULL DEFAULT 0",
+            "review_failures": "INTEGER NOT NULL DEFAULT 0",
+            "review_locked_until": "TEXT",
             "locked_until": "TEXT",
         },
     )
-    ensure_columns(connection, "worker_presence", {"instance_id": "TEXT NOT NULL DEFAULT ''"})
-    ensure_columns(connection, "reading_state", {"pdf_bookmark": "INTEGER"})
+    ensure_columns(
+        connection,
+        "worker_presence",
+        {"instance_id": "TEXT NOT NULL DEFAULT ''", "processing_profile": "TEXT NOT NULL DEFAULT ''"},
+    )
+    ensure_columns(connection, "reading_state", {"pdf_bookmark": "INTEGER", "notes_saved_at": "TEXT"})
     ensure_columns(
         connection,
         "bad_cases",
@@ -600,13 +812,19 @@ def ensure_schema_migrations(connection: sqlite3.Connection) -> None:
     ensure_columns(
         connection,
         "qa_logs",
-        {"citations_json": "TEXT NOT NULL DEFAULT '[]'", "retrieval_json": "TEXT NOT NULL DEFAULT '{}'"},
+        {
+            "citations_json": "TEXT NOT NULL DEFAULT '[]'",
+            "retrieval_json": "TEXT NOT NULL DEFAULT '{}'",
+            "starred": "INTEGER NOT NULL DEFAULT 0 CHECK(starred IN (0,1))",
+            "history_hidden_at": "TEXT",
+        },
     )
     for statement in (
         "CREATE INDEX IF NOT EXISTS idx_feedback_qa ON feedback(qa_log_id, user_id, team_id, feedback_id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_feedback_team ON feedback(team_id, created_at DESC, feedback_id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_cases_feedback ON bad_cases(feedback_id)",
         "CREATE INDEX IF NOT EXISTS idx_cases_team ON bad_cases(team_id, status, created_at DESC, bad_case_id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_qa_project ON qa_logs(user_id,team_id,project_id,qa_log_id DESC) WHERE history_hidden_at IS NULL",
         "CREATE INDEX IF NOT EXISTS idx_qa_history ON qa_logs(user_id, paper_id, qa_log_id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_jobs_paper_type ON jobs(paper_id, job_type, status, job_id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_jobs_team_status ON jobs(team_id, status, job_id)",
@@ -754,7 +972,9 @@ def save_paper_and_chunks(paper: dict[str, Any], chunks: list[dict[str, Any]]) -
     """Persist one paper and its generated chunks in a single transaction."""
     init_db()
 
-    with db_session() as connection:
+    with transaction() as connection:
+        if connection.execute("SELECT 1 FROM paper_trash WHERE paper_id=?", (paper["paper_id"],)).fetchone():
+            raise ValueError("论文在回收站中，不能更新正文。")
         connection.execute(
             """
             INSERT INTO papers (
@@ -874,7 +1094,7 @@ def save_qa_log(
     references, metrics = encode_evidence(citations, retrieval_details)
     with transaction() as connection:
         row = connection.execute(
-            """SELECT p.team_id, p.project_id, m.role FROM papers p
+            """SELECT p.team_id, p.project_id, m.role FROM live_papers p
                LEFT JOIN team_members m ON m.team_id = p.team_id AND m.user_id = ?
                WHERE p.paper_id = ?""",
             (user_id, paper_id),

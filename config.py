@@ -160,6 +160,7 @@ class Settings:
     mineru_output_dir: Path = env_path(("MINERU_OUTPUT_DIR", "MARKDOWN_DIR"), str(DATA_ROOT / "markdown"))
 
     # Embedding
+    embedding_enabled: bool = env_bool("EMBEDDING_ENABLED", True)
     embedding_provider: str = normalize_provider(env_value("EMBEDDING_PROVIDER", "zhipu"))
     embedding_api_key: str = first_env(
         ("EMBEDDING_API_KEY", "ZHIPU_API_KEY", "ZHIPUAI_API_KEY", "BIGMODEL_API_KEY")
@@ -201,6 +202,10 @@ class Settings:
     external_api_retry_max_seconds: float = env_float("EXTERNAL_API_RETRY_MAX_SECONDS", 8.0)
 
     def __post_init__(self) -> None:
+        # Explicit keyword-only mode also suppresses credentials inherited from
+        # provider-specific aliases. It leaves the configured language model available.
+        if not self.embedding_enabled:
+            object.__setattr__(self, "embedding_api_key", "")
         if self.offline:
             for key in (
                 "mineru_api_token",

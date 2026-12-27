@@ -46,7 +46,68 @@ def process(args: list[str], **environment: str) -> str:
     ).stdout
 
 
+def test_retrieval_imports() -> None:
+    # A running app has already imported most modules. Test both entry
+    # points in fresh interpreters so an import cycle cannot hide in the cache.
+    process(
+        [
+            "-c",
+            """
+import sys
+from src.vector_store import VectorStore
+from src import retrieval
+from src.retrieval import HybridRetriever, VectorRetriever
+assert HybridRetriever and VectorRetriever and VectorStore
+assert all(name in dir(retrieval) and getattr(retrieval, name) is not None for name in retrieval.__all__)
+assert not hasattr(retrieval, 'not_a_public_symbol')
+assert 'chromadb' not in sys.modules
+""",
+        ]
+    )
+    process(
+        [
+            "-c",
+            """
+import sys
+from src.retrieval import RETRIEVAL_INDEX_VERSION
+assert RETRIEVAL_INDEX_VERSION and 'config' not in sys.modules
+from src.retrieval import BM25Store
+from src.retrieval.bm25_store import BM25Store as Direct
+assert BM25Store is Direct
+assert not {'src.retrieval.hybrid_retriever', 'src.vector_store', 'src.embedding_client', 'chromadb'} & sys.modules.keys()
+""",
+        ]
+    )
+
+
 def test_configuration() -> None:
+    # Exercise the same alias problem even where Windows 8.3 names are disabled.
+    probe = """
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, 'scripts')
+from test_support import use_test_runtime
+root = Path(tempfile.gettempdir())
+tempfile.tempdir = str(root / 'child' / '..')
+(root / 'child').mkdir(exist_ok=True)
+with use_test_runtime() as folder:
+    from config import settings
+    assert Path(folder) == Path(folder).resolve()
+    assert settings.db_path.is_relative_to(Path(folder))
+    assert settings.log_dir.is_relative_to(Path(folder))
+    assert 'RAG_TEST_CONTAMINATION' not in os.environ
+    assert settings.offline and not settings.deepseek_api_key
+"""
+    alias_root = Path(runtime.name) / "alias"
+    alias_root.mkdir()
+    process(
+        ["-c", probe],
+        TEMP=str(alias_root),
+        TMP=str(alias_root),
+        TMPDIR=str(alias_root),
+        RAG_TEST_CONTAMINATION="unexpected",
+        DEEPSEEK_API_KEY="fixture",
+    )
     check = """from config import settings as s
 import json
 print(json.dumps([s.allow_registration,s.password_min_length,s.pdf_parse_provider,
@@ -68,6 +129,16 @@ print(json.dumps([s.allow_registration,s.password_min_length,s.pdf_parse_provide
         process(["-c", check], **env, PAPERMATE_OFFLINE="0", PAPERMATE_ALLOW_REGISTRATION="1")
     )
     assert enabled == [True, 12, "mineru", True, True, True, True]
+    for provider, alias in (("zhipu", "ZHIPU_API_KEY"), ("openai", "OPENAI_API_KEY")):
+        for key in (alias, "EMBEDDING_API_KEY"):
+            flags = {
+                "PAPERMATE_OFFLINE": "0",
+                "EMBEDDING_ENABLED": "0",
+                "DEEPSEEK_API_KEY": fake_key,
+                "EMBEDDING_PROVIDER": provider,
+                key: fake_key,
+            }
+            assert json.loads(process(["-c", check], **flags))[3:5] == [True, False]
     local = json.loads(process(["-c", check], PAPERMATE_OFFLINE="0", PDF_PARSE_PROVIDER="auto"))
     assert local[:3] == [True, 8, "pymupdf"]
     report = process(["scripts/doctor_backend.py", "--json", "--strict"], **env)
@@ -162,6 +233,13 @@ def test_deployment_files() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "USER papermate" in dockerfile and "COPY . " not in dockerfile
     assert "COPY ui/" in dockerfile and "-c requirements.lock" in dockerfile
+    full = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    local = (ROOT / "requirements-local.txt").read_text(encoding="utf-8")
+    models = (ROOT / "requirements-models.txt").read_text(encoding="utf-8")
+    assert "-r requirements-models.txt" in full and "-r requirements-local.txt" in models
+    assert "requirements-local.txt" in dockerfile and "requirements-models.txt" in dockerfile
+    assert "openai" in models and "openai" not in local
+    assert "chromadb" in full and "chromadb" not in models and "chromadb" not in local
     workflow = yaml.safe_load((ROOT / ".github/workflows/verify.yml").read_text(encoding="utf-8"))
     assert set(workflow["jobs"]) == {"verify", "compose"}
 
@@ -169,6 +247,7 @@ def test_deployment_files() -> None:
 if __name__ == "__main__":
     try:
         test_configuration()
+        test_retrieval_imports()
         test_process_checks()
         test_operator()
         test_rotating_log()

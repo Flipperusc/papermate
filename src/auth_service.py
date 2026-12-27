@@ -143,9 +143,9 @@ def authenticate_user(username: str, password: str) -> dict[str, Any] | None:
             return None
         cursor = connection.execute(
             """UPDATE users SET last_login_at = CURRENT_TIMESTAMP, login_failures = 0, locked_until = NULL
-               WHERE user_id = ? AND password_hash = ?
+               WHERE user_id = ? AND password_hash = ? AND session_version = ?
                AND (locked_until IS NULL OR locked_until <= CURRENT_TIMESTAMP)""",
-            (row["user_id"], row["password_hash"]),
+            (row["user_id"], row["password_hash"], row["session_version"]),
         )
         if not cursor.rowcount:
             return None
@@ -175,6 +175,18 @@ def change_password(user_id: int, current: str, new: str) -> None:
         )
         if not cursor.rowcount:
             raise ValueError("账户状态已变化，请重新登录。")
+
+
+def revoke_sessions(user_id: int, *, session_version: int) -> None:
+    """Invalidate the active session and its peers without changing the password."""
+    with transaction() as conn:
+        result = conn.execute(
+            """UPDATE users SET session_version=session_version+1
+               WHERE user_id=? AND session_version=?""",
+            (user_id, session_version),
+        )
+        if not result.rowcount:
+            raise PermissionError("登录状态已变化，请重新登录。")
 
 
 def get_user_by_id(user_id: int) -> dict[str, Any] | None:

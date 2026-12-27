@@ -6,6 +6,7 @@ import re
 import sqlite3
 from typing import Any
 
+from src import publication
 from src.card_catalog import CardCatalog
 from src.card_formats import CARD_FIELD_LABELS, UNKNOWN_VALUE
 from src.db import db_session, init_db, transaction
@@ -125,6 +126,7 @@ def list_card_libraries(user_id: int, team_id: int | None = None) -> list[dict[s
             FROM card_libraries l
             LEFT JOIN literature_cards c
                 ON c.library_id = l.library_id AND c.user_id = l.user_id
+                    AND EXISTS(SELECT 1 FROM live_papers p WHERE p.paper_id=c.paper_id AND p.team_id=c.team_id)
             {where_sql}
             GROUP BY l.library_id
             ORDER BY l.updated_at DESC, l.library_id DESC
@@ -276,7 +278,7 @@ def save_literature_card(
     if user_id is not None:
         with db_session() as conn:
             paper = conn.execute(
-                "SELECT team_id, project_id FROM papers WHERE paper_id = ?", (paper_id,)
+                "SELECT team_id, project_id FROM live_papers WHERE paper_id = ?", (paper_id,)
             ).fetchone()
         if (
             not paper
@@ -299,7 +301,7 @@ def save_literature_card(
             paper_row = connection.execute(
                 """
                 SELECT team_id, project_id
-                FROM papers
+                FROM live_papers
                 WHERE paper_id = ?
                 """,
                 (paper_id,),
@@ -384,7 +386,10 @@ def get_literature_card_by_paper(
         raise PermissionError("读取卡片需要指定账户和团队。")
     require_team_role(user_id, team_id)
     init_db()
-    where_clauses = ["paper_id = ?"]
+    where_clauses = [
+        "paper_id = ?",
+        "EXISTS(SELECT 1 FROM live_papers p WHERE p.paper_id=literature_cards.paper_id AND p.team_id=literature_cards.team_id)",
+    ]
     parameters: list[Any] = [paper_id]
     if user_id is not None:
         where_clauses.append("user_id = ?")
@@ -417,49 +422,30 @@ def update_literature_card(
     fields: dict[str, str],
     user_id: int | None = None,
     team_id: int | None = None,
+    *,
+    revision: int | None = None,
+    reference: dict[str, str] | None = None,
 ) -> None:
-    """Update structured fields and regenerate markdown."""
+    """Update reviewed fields. Older clients may leave publication metadata untouched."""
     _require_card_write(user_id, team_id)
-    init_db()
-    normalized_fields = {
-        key: str(fields.get(key) or "").strip() or UNKNOWN_VALUE for key in CARD_FIELD_LABELS
-    }
-    markdown = build_card_markdown(normalized_fields)
-
+    normalized = {k: str(fields.get(k) or "").strip() or UNKNOWN_VALUE for k in CARD_FIELD_LABELS}
+    if any(len(v) > 5000 for v in normalized.values()):
+        raise ValueError("每个卡片字段最多 5000 个字符。")
+    values = {**normalized, "markdown": build_card_markdown(normalized)}
+    if reference is not None:
+        values.update(publication.normalize(reference))
+    # Column identifiers only come from the two field allowlists above.
+    assignments = ", ".join(f"{key}=:{key}" for key in values)
     with db_session() as connection:
-        connection.execute(
-            """
-            UPDATE literature_cards
-            SET
-                title = ?,
-                authors = ?,
-                year = ?,
-                research_field = ?,
-                research_question = ?,
-                method_summary = ?,
-                datasets = ?,
-                markdown = ?,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE card_id = ?
-                AND (? IS NULL OR user_id = ?)
-                AND (? IS NULL OR team_id = ?)
-            """,
-            (
-                normalized_fields["title"],
-                normalized_fields["authors"],
-                normalized_fields["year"],
-                normalized_fields["research_field"],
-                normalized_fields["research_question"],
-                normalized_fields["method_summary"],
-                normalized_fields["datasets"],
-                markdown,
-                card_id,
-                user_id,
-                user_id,
-                team_id,
-                team_id,
-            ),
+        cursor = connection.execute(
+            f"""UPDATE literature_cards SET {assignments},revision=revision+1,updated_at=CURRENT_TIMESTAMP
+                WHERE card_id=:cid AND user_id=:uid AND team_id=:team AND (:rev IS NULL OR revision=:rev)
+                AND EXISTS(SELECT 1 FROM live_papers p WHERE p.paper_id=literature_cards.paper_id
+                           AND p.team_id=literature_cards.team_id)""",
+            {**values, "cid": card_id, "uid": user_id, "team": team_id, "rev": revision},
         )
+        if not cursor.rowcount:
+            raise ValueError("卡片已变更或不再可编辑。请先复制本次修改，关闭后重新打开卡片。")
 
 
 @transaction()
@@ -477,6 +463,7 @@ def delete_literature_card(
             """
             DELETE FROM literature_cards
             WHERE card_id = ?
+                AND EXISTS(SELECT 1 FROM live_papers p WHERE p.paper_id=literature_cards.paper_id AND p.team_id=literature_cards.team_id)
                 AND (? IS NULL OR user_id = ?)
                 AND (? IS NULL OR team_id = ?)
             """,
@@ -489,28 +476,29 @@ def delete_literature_cards(
     card_ids: list[int],
     user_id: int | None = None,
     team_id: int | None = None,
+    *,
+    revisions: dict[int, int] | None = None,
 ) -> int:
     """Delete multiple saved literature cards and return the affected count."""
     _require_card_write(user_id, team_id)
     init_db()
-    clean_ids = [int(card_id) for card_id in card_ids]
+    clean_ids = list(dict.fromkeys(int(card_id) for card_id in card_ids))
     if not clean_ids:
         return 0
 
     placeholders = ",".join("?" for _ in clean_ids)
-    user_filter = " AND user_id = ?" if user_id is not None else ""
-    team_filter = " AND team_id = ?" if team_id is not None else ""
-    parameters: list[Any] = [*clean_ids]
-    if user_id is not None:
-        parameters.append(int(user_id))
-    if team_id is not None:
-        parameters.append(int(team_id))
-
+    where = f"""WHERE card_id IN ({placeholders}) AND user_id=? AND team_id=?
+        AND EXISTS(SELECT 1 FROM live_papers p WHERE p.paper_id=literature_cards.paper_id
+                   AND p.team_id=literature_cards.team_id)"""
+    parameters = [*clean_ids, user_id, team_id]
     with db_session() as connection:
-        cursor = connection.execute(
-            f"DELETE FROM literature_cards WHERE card_id IN ({placeholders}){user_filter}{team_filter}",
-            parameters,
-        )
+        if revisions is not None:
+            existing = dict(
+                connection.execute(f"SELECT card_id,revision FROM literature_cards {where}", parameters)
+            )
+            if existing != revisions or set(existing) != set(clean_ids):
+                raise ValueError("部分卡片已变更或移除，本次未删除任何卡片。请刷新后重新选择。")
+        cursor = connection.execute(f"DELETE FROM literature_cards {where}", parameters)
         return int(cursor.rowcount)
 
 
@@ -518,6 +506,34 @@ def _require_card_write(user_id: int | None, team_id: int | None) -> None:
     if user_id is None or team_id is None:
         raise PermissionError("修改卡片需要指定账户和团队。")
     require_team_role(user_id, team_id, "editor")
+
+
+def configure_library(
+    user_id: int,
+    team_id: int,
+    library_id: int,
+    name: str,
+    visible: bool,
+    *,
+    expected: tuple[str, str],
+) -> None:
+    """Apply a rename and a change of audience atomically."""
+    with transaction() as conn:
+        _require_card_write(user_id, team_id)
+        cursor = conn.execute(
+            """UPDATE card_libraries SET name=?,visibility=?,updated_at=CURRENT_TIMESTAMP
+               WHERE user_id=? AND team_id=? AND library_id=? AND name=? AND visibility=?""",
+            (
+                normalize_library_name(name),
+                "team" if visible else "private",
+                user_id,
+                team_id,
+                library_id,
+                *expected,
+            ),
+        )
+        if not cursor.rowcount:
+            raise ValueError("卡片库设置已变化，请刷新后重新确认名称与共享范围。")
 
 
 def set_library_visibility(user_id: int, team_id: int, library_id: int, visible: bool) -> None:
