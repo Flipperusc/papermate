@@ -185,6 +185,16 @@ class Walkthrough:
         if name not in {"论文工作台", "退出登录"}:
             expect(self.page.locator(".pm-heading h1")).to_have_text([name])
 
+    def collapse_mobile_sidebar(self) -> None:
+        # Streamlit can restore an explicit desktop choice when the same
+        # browser signs in at phone width. Dismiss the overlay via its button.
+        panel = self.page.get_by_test_id("stSidebarContent")
+        expect(panel).to_have_attribute("data-pm-expanded", re.compile(r"^(true|false)$"))
+        if panel.get_attribute("data-pm-expanded") == "true":
+            self.page.get_by_role("button", name="收起侧栏", exact=True).click()
+        expect(panel).to_have_attribute("inert", "")
+        expect(self.page.get_by_role("button", name="展开侧栏", exact=True)).to_be_visible()
+
     def label(self, name: str):
         return self.page.locator("input,textarea").and_(self.page.get_by_label(name, exact=True))
 
@@ -630,6 +640,7 @@ class Walkthrough:
         self.label("密码").fill(self.password)
         self.btn("登录 PaperMate").click()
         expect(self.page.locator(".pm-heading h1")).to_have_text(["论文工作台"])
+        self.collapse_mobile_sidebar()
         self.btn("打开").first.click()
         expect(self.page.locator(".pm-article")).to_be_visible()
         self.page.get_by_text("研究工具", exact=True).click()
@@ -643,9 +654,7 @@ class Walkthrough:
         expect(self.page.locator(".pm-article")).to_be_visible()
         expect(self.page.locator(".st-key-pm_tools")).to_have_count(0)
         self.nav("论文库")
-        collapse = self.page.get_by_test_id("stSidebarCollapseButton")
-        if collapse.is_visible():
-            collapse.click()
+        self.collapse_mobile_sidebar()
         expect(self.page.get_by_text(PAPER, exact=True)).to_be_visible()
         self.check("390px login, single-pane tools, focus mode and sidebar navigation")
         self.page.set_viewport_size({"width": 1440, "height": 920})
